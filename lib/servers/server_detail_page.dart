@@ -38,6 +38,7 @@ import 'systemd_tab.dart';
 import 'tab_visibility.dart';
 import 'terminal_tabs_provider.dart';
 import 'web_server_tab.dart';
+import 'workspace_sidebar.dart';
 
 class ServerDetailPage extends ConsumerStatefulWidget {
   const ServerDetailPage({
@@ -66,6 +67,7 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
   AsyncValue<List<ServerProcess>> _processes = const AsyncValue.data([]);
   Timer? _refreshTimer;
   late final FocusedServerNotifier _focusedServerNotifier;
+  late final WorkspaceSidebarNotifier _sidebarNotifier;
   var _refreshing = false;
   var _hasLoadedProcesses = false;
   late int _activeTabIndex;
@@ -101,6 +103,7 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
   void initState() {
     super.initState();
     _activeTabIndex = widget.initialTab.clamp(0, _tabCount - 1);
+    _sidebarNotifier = ref.read(workspaceSidebarProvider.notifier);
     // Everything initialized below feeds the SSH-collected tabs (processes,
     // runtimes, metrics refresh). A browser only shows the MaidCafe daemon tab,
     // which manages its own daemon session.
@@ -138,6 +141,9 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
 
   @override
   void dispose() {
+    final sidebar = _sidebarNotifier;
+    final detailServerId = widget.server.id;
+    Future.microtask(() => sidebar.clearAgentOrigin(detailServerId));
     _refreshTimer?.cancel();
     _closeProcessesSse();
     _closeRuntimesSse();
@@ -1418,6 +1424,11 @@ class _ServerIdentity extends ConsumerWidget {
               ),
             ],
           ),
+        ),
+        IconButton(
+          tooltip: 'sidebarAgentForServer'.tr(args: [server.name]),
+          icon: const Icon(Symbols.smart_toy),
+          onPressed: () => openAgentForServer(context, ref, server),
         ),
       ],
     );

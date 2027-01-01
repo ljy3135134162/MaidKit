@@ -54,6 +54,28 @@ void main() {
     expect(loaded.modelId, 2);
   });
 
+  test('scoped conversations keep their server across a fresh store', () async {
+    final scopedId = await store.saveConversation(
+      const AgentConversationDraft(
+        title: 'Server A',
+        serverId: 7,
+        messages: [AgentConversationMessage(role: 'user', text: 'status')],
+      ),
+    );
+    final legacyId = await store.saveConversation(
+      draft('Global', const [
+        AgentConversationMessage(role: 'user', text: 'status'),
+      ]),
+    );
+    final reopened = AgentConversationStore(directory: temp);
+    expect((await reopened.conversation(scopedId))?.serverId, 7);
+    expect((await reopened.conversation(legacyId))?.serverId, isNull);
+    expect(
+      (await reopened.list()).where((chat) => chat.serverId == 7).single.id,
+      scopedId,
+    );
+  });
+
   test('list returns conversations newest first', () async {
     final first = await store.saveConversation(
       draft('A', const [AgentConversationMessage(role: 'user', text: 'a')]),
@@ -200,9 +222,8 @@ void main() {
     await File('${temp.path}${Platform.pathSeparator}99.jsonl').writeAsString(
       'not json\n{"id":99,"title":"broken","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}\n',
     );
-    await File(
-      '${temp.path}${Platform.pathSeparator}notes.txt',
-    ).writeAsString('ignored\n');
+    await File('${temp.path}${Platform.pathSeparator}notes.txt')
+        .writeAsString('ignored\n');
     final id = await store.saveConversation(
       draft('Ok', const [AgentConversationMessage(role: 'user', text: 'y')]),
     );

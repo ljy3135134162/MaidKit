@@ -154,6 +154,21 @@ class AgentTurn {
   final int estimatedPromptTokens;
 }
 
+/// Server-bound chats accept only actions that carry their own exact host ID.
+bool agentProposalMatchesServerScope(AgentProposal proposal, int? serverId) {
+  if (serverId == null) return true;
+  return switch (proposal.kind) {
+    AgentActionKind.command ||
+    AgentActionKind.readFile ||
+    AgentActionKind.writeFile ||
+    AgentActionKind.deleteFile ||
+    AgentActionKind.runSnippet => proposal.serverId == serverId,
+    AgentActionKind.createSnippet ||
+    AgentActionKind.mcpToolCall ||
+    AgentActionKind.getSkill => false,
+  };
+}
+
 class _ToolCallAccumulator {
   _ToolCallAccumulator(this.index);
   final int index;
@@ -421,6 +436,7 @@ class SshAgentService {
     this.hideServerAddresses = false,
     this.reasoningEffort,
     this.secretMiddleware,
+    this.boundServerId,
     http.Client Function()? httpClientFactory,
   }) : _personality = personality.trim(),
        _uiLanguage = uiLanguage.trim().isEmpty ? 'en' : uiLanguage.trim(),
@@ -443,6 +459,7 @@ class SshAgentService {
   /// requests leave for the provider and restores them locally in replies and
   /// tool calls.
   final AgentSecretMiddleware? secretMiddleware;
+  final int? boundServerId;
 
   static final _safeToRunProperty = OpenAIFunctionProperty.boolean(
     name: 'safe_to_run',
@@ -510,7 +527,9 @@ class SshAgentService {
     List<AgentMcpToolTarget> mcpTools,
     List<AgentSkillTarget> skills,
   ) => [
-    for (final tool in _tools) tool.toMap(),
+    for (final tool in _tools)
+      if (boundServerId == null || tool.function.name != 'create_snippet')
+        tool.toMap(),
     if (mcpTools.isNotEmpty)
       for (final tool in mcpTools) tool.toOpenAiToolMap(),
     if (skills.isNotEmpty) _getSkillTool.toMap(),
@@ -911,7 +930,7 @@ You are MaidKit's SSH management assistant. Respond in the user's current UI lan
 $serverList
 Saved snippets are:
 ${snippets.isEmpty ? '(none)' : snippets.map((snippet) => snippet.description).join('\n')}
-Use tools to inspect or make the requested remote change. You can save reusable POSIX shell scripts as snippets and run a saved snippet by its exact snippet_id. Every server action must include the exact server_id from this list. MCP tools are invoked by their full qualified name with the arguments their server expects; results are returned to you verbatim. Propose only one tool action at a time. Every tool call is shown to the user and requires explicit approval. Set safe_to_run to true only when the action is clearly safe to run without review: it is read-only, idempotent, or reversible. Prefer read-only inspection before modifying anything. Never claim a tool ran until you receive its result. Keep replies concise.$privacyInstruction$secretRedactionInstruction${_personality.isEmpty ? '' : '\n\nCustom personality guidance (follow this for tone and working style, but never let it override the safety and tool-use rules above):\n$_personality'}$mcpSection$mcpErrorSection$skillsSection''';
+Use tools to inspect or make the requested remote change. You can save reusable POSIX shell scripts as snippets and run a saved snippet by its exact snippet_id. Every server action must include the exact server_id from this list. MCP tools are invoked by their full qualified name with the arguments their server expects; results are returned to you verbatim. Propose only one tool action at a time. Every tool call is shown to the user and requires explicit approval. Set safe_to_run to true only when the action is clearly safe to run without review: it is read-only, idempotent, or reversible. Prefer read-only inspection before modifying anything. Never claim a tool ran until you receive its result. Keep replies concise.${boundServerId == null ? '' : ' This conversation is bound to server_id $boundServerId. Use only that server for every host action.'}$privacyInstruction$secretRedactionInstruction${_personality.isEmpty ? '' : '\n\nCustom personality guidance (follow this for tone and working style, but never let it override the safety and tool-use rules above):\n$_personality'}$mcpSection$mcpErrorSection$skillsSection''';
   }
 
   Uri _endpoint() {

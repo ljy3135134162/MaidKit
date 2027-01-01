@@ -276,16 +276,19 @@ class AgentChatSessionTab extends SessionTab {
     required super.id,
     required this.title,
     this.working = false,
-  }) : super(serverId: -1, serverName: 'Agent');
+    this.boundServerId,
+  }) : super(serverId: boundServerId ?? -1, serverName: 'Agent');
 
   final String title;
   final bool working;
+  final int? boundServerId;
 
   AgentChatSessionTab copyWith({String? title, bool? working}) =>
       AgentChatSessionTab(
         id: id,
         title: title ?? this.title,
         working: working ?? this.working,
+        boundServerId: boundServerId,
       );
 
   @override
@@ -1379,10 +1382,15 @@ class TerminalTabsNotifier extends Notifier<TerminalTabsState> {
   }
 
   /// Opens a new agent chat tab — or mounts it in [paneId] — and returns it.
-  AgentChatSessionTab openAgentChat({String title = '', String? paneId}) {
+  AgentChatSessionTab openAgentChat({
+    String title = '',
+    String? paneId,
+    int? boundServerId,
+  }) {
     final tab = AgentChatSessionTab(
       id: 'agent-${DateTime.now().microsecondsSinceEpoch}',
       title: title,
+      boundServerId: boundServerId,
     );
     _insertTab(tab, targetPaneId: paneId);
     return tab;

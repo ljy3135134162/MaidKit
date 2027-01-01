@@ -27,8 +27,20 @@ const double workspaceSidebarMinBreakpoint = 1024.0;
 const double workspaceSidebarMinWidth = 260.0;
 const double workspaceSidebarMaxWidth = 640.0;
 
+void openAgentForServer(BuildContext context, WidgetRef ref, Server server) {
+  if (MediaQuery.sizeOf(context).width < workspaceSidebarMinBreakpoint) {
+    ref
+        .read(terminalTabsProvider.notifier)
+        .openAgentChat(title: server.name, boundServerId: server.id);
+    return;
+  }
+  ref.read(workspaceSidebarProvider.notifier).openAgentForServer(server.id);
+}
+
 /// Which tool the workspace sidebar is showing.
 enum WorkspaceSidebarSection { files, agent }
+
+enum SidebarAgentMode { follow, fixed, global }
 
 /// How the file-transfer panel chooses its server.
 enum FileTransferServerMode {
@@ -60,6 +72,11 @@ class WorkspaceSidebarState {
     this.transferMode = FileTransferServerMode.follow,
     this.fixedServerId,
     this.fileNavigationRequest,
+    this.agentMode = SidebarAgentMode.follow,
+    this.agentServerId,
+    this.agentOriginTabId,
+    this.agentOriginPaneId,
+    this.agentOriginContentId,
     this.width,
   });
 
@@ -68,6 +85,11 @@ class WorkspaceSidebarState {
   final FileTransferServerMode transferMode;
   final int? fixedServerId;
   final SidebarFileNavigationRequest? fileNavigationRequest;
+  final SidebarAgentMode agentMode;
+  final int? agentServerId;
+  final String? agentOriginTabId;
+  final String? agentOriginPaneId;
+  final String? agentOriginContentId;
   final double? width;
 
   WorkspaceSidebarState copyWith({
@@ -77,6 +99,12 @@ class WorkspaceSidebarState {
     int? fixedServerId,
     bool clearFixedServer = false,
     SidebarFileNavigationRequest? fileNavigationRequest,
+    SidebarAgentMode? agentMode,
+    int? agentServerId,
+    String? agentOriginTabId,
+    String? agentOriginPaneId,
+    String? agentOriginContentId,
+    bool clearAgentOrigin = false,
     double? width,
     bool clearWidth = false,
   }) => WorkspaceSidebarState(
@@ -87,6 +115,17 @@ class WorkspaceSidebarState {
         ? null
         : fixedServerId ?? this.fixedServerId,
     fileNavigationRequest: fileNavigationRequest ?? this.fileNavigationRequest,
+    agentMode: agentMode ?? this.agentMode,
+    agentServerId: agentServerId ?? this.agentServerId,
+    agentOriginTabId: clearAgentOrigin
+        ? null
+        : agentOriginTabId ?? this.agentOriginTabId,
+    agentOriginPaneId: clearAgentOrigin
+        ? null
+        : agentOriginPaneId ?? this.agentOriginPaneId,
+    agentOriginContentId: clearAgentOrigin
+        ? null
+        : agentOriginContentId ?? this.agentOriginContentId,
     width: clearWidth ? null : width ?? this.width,
   );
 }
@@ -121,6 +160,15 @@ class WorkspaceSidebarNotifier extends Notifier<WorkspaceSidebarState> {
     ref.listen<int?>(followedTerminalServerIdProvider, (_, next) {
       if (next != null) _lastFollowServerId = next;
     });
+    ref.listen<TerminalTabsState>(terminalTabsProvider, (_, next) {
+      final tab = next.selectedTab;
+      if (state.agentOriginTabId != null &&
+          (tab?.id != state.agentOriginTabId ||
+              tab?.focusedPaneId != state.agentOriginPaneId ||
+              tab?.focusedPane?.tab?.id != state.agentOriginContentId)) {
+        state = state.copyWith(clearAgentOrigin: true);
+      }
+    });
     return const WorkspaceSidebarState();
   }
 
@@ -134,6 +182,35 @@ class WorkspaceSidebarNotifier extends Notifier<WorkspaceSidebarState> {
   void setSection(WorkspaceSidebarSection section) {
     if (state.section == section) return;
     state = state.copyWith(section: section);
+  }
+
+  void openAgentForServer(int serverId) {
+    final selectedTab = ref.read(terminalTabsProvider).selectedTab;
+    state = state.copyWith(
+      visible: true,
+      section: WorkspaceSidebarSection.agent,
+      agentMode: SidebarAgentMode.follow,
+      agentServerId: serverId,
+      agentOriginTabId: selectedTab?.id,
+      agentOriginPaneId: selectedTab?.focusedPaneId,
+      agentOriginContentId: selectedTab?.focusedPane?.tab?.id,
+    );
+  }
+
+  void clearAgentOrigin(int serverId) {
+    if (state.agentServerId != serverId ||
+        state.agentMode != SidebarAgentMode.follow) {
+      return;
+    }
+    state = state.copyWith(clearAgentOrigin: true);
+  }
+
+  void setAgentTarget(SidebarAgentMode mode, {int? serverId}) {
+    state = state.copyWith(
+      agentMode: mode,
+      agentServerId: serverId,
+      clearAgentOrigin: true,
+    );
   }
 
   void setTransferMode(FileTransferServerMode mode) {
@@ -908,17 +985,129 @@ class _SidebarFileBrowserState extends ConsumerState<_SidebarFileBrowser> {
 
 /// Reuses the agent chat's own tab render inside the sidebar, presenting
 /// conversation history as a bottom sheet rather than a nested sidebar.
-class _SidebarAgentSection extends StatelessWidget {
+class _SidebarAgentSection extends ConsumerStatefulWidget {
   const _SidebarAgentSection();
 
   @override
-  Widget build(BuildContext context) => const AgentPage(
-    tabId: 'workspace-sidebar-agent',
-    autofocus: false,
-    historyAsSheet: true,
-    onTitleChanged: _noopTitle,
-    onWorkingChanged: _noopWorking,
-  );
+  ConsumerState<_SidebarAgentSection> createState() =>
+      _SidebarAgentSectionState();
+}
+
+class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
+  final _openedServers = <int?>{};
+
+  @override
+  Widget build(BuildContext context) {
+    final sidebar = ref.watch(workspaceSidebarProvider);
+    final servers =
+        ref.watch(serversProvider).asData?.value ?? const <Server>[];
+    final selectedTab = ref.watch(terminalTabsProvider).selectedTab;
+    final activeContent = selectedTab?.focusedPane?.tab;
+    final activeServerId = activeContent != null && activeContent.serverId > 0
+        ? activeContent.serverId
+        : null;
+    final originStillSelected =
+        sidebar.agentOriginTabId != null &&
+        selectedTab?.id == sidebar.agentOriginTabId &&
+        selectedTab?.focusedPaneId == sidebar.agentOriginPaneId &&
+        activeContent?.id == sidebar.agentOriginContentId;
+    final serverId = switch (sidebar.agentMode) {
+      SidebarAgentMode.follow =>
+        originStillSelected ? sidebar.agentServerId : activeServerId,
+      SidebarAgentMode.fixed => sidebar.agentServerId,
+      SidebarAgentMode.global => null,
+    };
+    if (serverId != null || sidebar.agentMode == SidebarAgentMode.global) {
+      _openedServers.add(serverId);
+    }
+    final selectedServer = servers
+        .where((server) => server.id == serverId)
+        .firstOrNull;
+    final label = sidebar.agentMode == SidebarAgentMode.global
+        ? 'sidebarAgentAllServers'.tr()
+        : serverId == null
+        ? 'sidebarAgentSelectServer'.tr()
+        : selectedServer?.name ?? 'agentServerGone'.tr();
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              PopupMenuButton<Object>(
+                tooltip: 'sidebarAgentTarget'.tr(),
+                icon: const Icon(Symbols.dns),
+                onSelected: (choice) {
+                  final notifier = ref.read(workspaceSidebarProvider.notifier);
+                  if (choice == SidebarAgentMode.follow) {
+                    notifier.setAgentTarget(
+                      SidebarAgentMode.follow,
+                      serverId: activeServerId ?? serverId,
+                    );
+                  } else if (choice == SidebarAgentMode.global) {
+                    notifier.setAgentTarget(SidebarAgentMode.global);
+                  } else if (choice is int) {
+                    notifier.setAgentTarget(
+                      SidebarAgentMode.fixed,
+                      serverId: choice,
+                    );
+                  }
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem<Object>(
+                    value: SidebarAgentMode.follow,
+                    enabled: activeServerId != null,
+                    child: Text('sidebarAgentFollow'.tr()),
+                  ),
+                  PopupMenuItem<Object>(
+                    value: SidebarAgentMode.global,
+                    child: Text('sidebarAgentAllServers'.tr()),
+                  ),
+                  for (final server in servers)
+                    PopupMenuItem<Object>(
+                      value: server.id,
+                      child: Text(server.name),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (serverId == null && sidebar.agentMode != SidebarAgentMode.global)
+          Expanded(child: Center(child: Text('sidebarAgentSelectServer'.tr())))
+        else
+          Expanded(
+            child: Stack(
+              children: [
+                for (final id in _openedServers)
+                  Offstage(
+                    offstage: id != serverId,
+                    child: ExcludeFocus(
+                      excluding: id != serverId,
+                      child: AgentPage(
+                        key: ValueKey('sidebar-agent-$id'),
+                        tabId: 'workspace-sidebar-agent-$id',
+                        serverId: id,
+                        autofocus: false,
+                        historyAsSheet: true,
+                        onTitleChanged: _noopTitle,
+                        onWorkingChanged: _noopWorking,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
 
   static void _noopTitle(String _) {}
   static void _noopWorking(bool _) {}

@@ -402,11 +402,21 @@ void main() {
   testWidgets(
     'animates open/close via tab bar toggle, keeps agent chat, and opens history as a sheet',
     (tester) async {
-      await pumpWorkspace(
+      final server = _server(1, 'Alpha');
+      final container = await pumpWorkspace(
         tester,
+        servers: [server],
         withAgentProviders: true,
         viewSize: const Size(1024, 800),
       );
+      container.read(terminalTabsProvider.notifier).state = TerminalTabsState(
+        tabs: [
+          _tab('dashboard', const DashboardTab()),
+          _tab('alpha', _terminalTab(1, 'Alpha')),
+        ],
+        selectedTabId: 'alpha',
+      );
+      await tester.pumpAndSettle();
 
       // Starts closed on dashboard.
       expect(find.text('sidebarFiles'.tr()), findsNothing);
@@ -429,6 +439,10 @@ void main() {
       await tester.tap(find.text('sidebarAgent'.tr()));
       await tester.pumpAndSettle();
       expect(find.byType(AgentChatView), findsOneWidget);
+      expect(
+        find.byType(AgentChatView).evaluate().single.widget,
+        isA<AgentChatView>().having((view) => view.serverId, 'serverId', 1),
+      );
 
       // History button opens a bottom sheet instead of a nested sidebar.
       await tester.tap(find.byTooltip('agentConversations'.tr()));
@@ -448,6 +462,149 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'agent follows the selected server and requires an explicit global choice',
+    (tester) async {
+      final container = await pumpWorkspace(
+        tester,
+        servers: [_server(1, 'Alpha'), _server(2, 'Beta')],
+        withAgentProviders: true,
+      );
+      final tabs = container.read(terminalTabsProvider.notifier);
+      tabs.state = TerminalTabsState(
+        tabs: [
+          _tab('dashboard', const DashboardTab()),
+          _tab('alpha', _terminalTab(1, 'Alpha')),
+          _tab('beta', _terminalTab(2, 'Beta')),
+        ],
+        selectedTabId: 'alpha',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('sidebarShow'.tr()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('sidebarAgent'.tr()));
+      await tester.pumpAndSettle();
+      expect(
+        (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+            .serverId,
+        1,
+      );
+
+      tabs.selectTab('beta');
+      await tester.pumpAndSettle();
+      expect(
+        (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+            .serverId,
+        2,
+      );
+
+      tabs.selectTab('dashboard');
+      await tester.pumpAndSettle();
+      expect(find.text('sidebarAgentSelectServer'.tr()), findsWidgets);
+      expect(find.byType(AgentChatView), findsNothing);
+
+      final sidebar = container.read(workspaceSidebarProvider.notifier);
+      sidebar.openAgentForServer(1);
+      await tester.pumpAndSettle();
+      expect(
+        (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+            .serverId,
+        1,
+      );
+      sidebar.clearAgentOrigin(1);
+      await tester.pumpAndSettle();
+      expect(find.byType(AgentChatView), findsNothing);
+
+      await tester.tap(find.byTooltip('sidebarAgentTarget'.tr()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('sidebarAgentAllServers'.tr()).last);
+      await tester.pumpAndSettle();
+      expect(
+        (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+            .serverId,
+        isNull,
+      );
+    },
+  );
+
+  testWidgets('opening from the other split pane targets that server', (
+    tester,
+  ) async {
+    final container = await pumpWorkspace(
+      tester,
+      servers: [_server(1, 'Alpha'), _server(2, 'Beta')],
+      withAgentProviders: true,
+    );
+    final tabs = container.read(terminalTabsProvider.notifier);
+    tabs.state = TerminalTabsState(
+      tabs: [
+        _tab('dashboard', const DashboardTab()),
+        WorkspaceTab(
+          id: 'split',
+          panes: {
+            'a': TabPane(id: 'a', tab: _terminalTab(1, 'Alpha')),
+            'b': TabPane(id: 'b', tab: _terminalTab(2, 'Beta')),
+          },
+          layout: const SessionLayoutSplit(
+            id: 'split-layout',
+            axis: SessionSplitAxis.horizontal,
+            first: SessionLayoutLeaf('a'),
+            second: SessionLayoutLeaf('b'),
+          ),
+          focusedPaneId: 'a',
+        ),
+      ],
+      selectedTabId: 'split',
+    );
+    await tester.pumpAndSettle();
+    container.read(workspaceSidebarProvider.notifier).openAgentForServer(2);
+    await tester.pumpAndSettle();
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .serverId,
+      2,
+    );
+
+    tabs.focusPane('b');
+    await tester.pumpAndSettle();
+    tabs.focusPane('a');
+    await tester.pumpAndSettle();
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .serverId,
+      1,
+    );
+  });
+
+  testWidgets('narrow workspace opens a server-bound chat tab', (tester) async {
+    final container = await pumpWorkspace(
+      tester,
+      servers: [_server(1, 'Alpha')],
+      withAgentProviders: true,
+      viewSize: const Size(800, 700),
+    );
+    container.read(terminalTabsProvider.notifier).state = TerminalTabsState(
+      tabs: [
+        _tab('dashboard', const DashboardTab()),
+        _tab('alpha', _terminalTab(1, 'Alpha')),
+      ],
+      selectedTabId: 'alpha',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byTooltip('sidebarAgentForServer'.tr(args: ['Alpha'])),
+    );
+    await tester.pumpAndSettle();
+
+    expect(container.read(workspaceSidebarProvider).visible, isFalse);
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .serverId,
+      1,
+    );
+  });
 
   testWidgets(
     'terminal right-click open file management opens the sidebar at terminal cwd',

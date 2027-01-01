@@ -62,11 +62,13 @@ class AgentConversationDraft {
     required this.messages,
     this.providerId,
     this.modelId,
+    this.serverId,
   });
   final String title;
   final List<AgentConversationMessage> messages;
   final int? providerId;
   final int? modelId;
+  final int? serverId;
 }
 
 /// A saved agent conversation. History lives as a JSON Lines file in a folder
@@ -79,6 +81,7 @@ class AgentConversation {
     this.messages = const [],
     this.providerId,
     this.modelId,
+    this.serverId,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -87,6 +90,7 @@ class AgentConversation {
   final List<AgentConversationMessage> messages;
   final int? providerId;
   final int? modelId;
+  final int? serverId;
   final DateTime createdAt;
   final DateTime updatedAt;
 }
@@ -189,6 +193,7 @@ class AgentConversationStore {
       title: header.title,
       providerId: header.providerId,
       modelId: header.modelId,
+      serverId: header.serverId,
       createdAt: header.createdAt,
       updatedAt: header.updatedAt,
       messages: messages,
@@ -223,6 +228,7 @@ class AgentConversationStore {
         'title': draft.title,
         'providerId': draft.providerId,
         'modelId': draft.modelId,
+        if (draft.serverId != null) 'serverId': draft.serverId,
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': now.toIso8601String(),
       }),
@@ -329,6 +335,7 @@ class AgentConversationStore {
       title: decoded['title'] as String? ?? '',
       providerId: decoded['providerId'] as int?,
       modelId: decoded['modelId'] as int?,
+      serverId: decoded['serverId'] as int?,
       createdAt:
           DateTime.tryParse(decoded['createdAt'] as String? ?? '') ??
           DateTime.fromMillisecondsSinceEpoch(0),

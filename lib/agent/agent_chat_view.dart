@@ -94,6 +94,7 @@ class AgentChatView extends ConsumerStatefulWidget {
     required this.onTitleChanged,
     required this.onWorkingChanged,
     this.historyAsSheet = false,
+    this.serverId,
   });
 
   final String tabId;
@@ -107,6 +108,9 @@ class AgentChatView extends ConsumerStatefulWidget {
   /// When true, conversation history opens as a modal bottom sheet instead of
   /// a nested sidebar (used when embedded inside the workspace sidebar).
   final bool historyAsSheet;
+
+  /// When set, this chat can execute host actions only on this server.
+  final int? serverId;
 
   @override
   ConsumerState<AgentChatView> createState() => _AgentChatViewState();
@@ -502,7 +506,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     final attachments = List<AgentAttachment>.of(_attachments);
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        servers.isEmpty ||
+        _serverTargets(servers).isEmpty ||
         _proposal != null) {
       return;
     }
@@ -547,7 +551,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         _working ||
         _proposal != null ||
         _queuedPrompts.isEmpty ||
-        servers.isEmpty) {
+        _serverTargets(servers).isEmpty) {
       return;
     }
     final queued = _queuedPrompts.removeAt(0);
@@ -561,7 +565,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     final mentions = _liveMentions(text, List<AgentMention>.of(_mentions));
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        servers.isEmpty ||
+        _serverTargets(servers).isEmpty ||
         _working ||
         _proposal != null) {
       return;
@@ -576,7 +580,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   ]) async {
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        servers.isEmpty ||
+        _serverTargets(servers).isEmpty ||
         _working ||
         _proposal != null) {
       return;
@@ -630,6 +634,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         hideServerAddresses: ref.read(hideServerAddressesProvider),
         reasoningEffort: _reasoning.effort,
         secretMiddleware: redactSecrets ? _secretMiddleware : null,
+        boundServerId: widget.serverId,
       );
       _measureLiveContext(
         agent: agent,
@@ -716,6 +721,9 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     if (approvedProposal == null || _pendingPrompt == null) {
       return;
     }
+    if (!agentProposalMatchesServerScope(approvedProposal, widget.serverId)) {
+      throw StateError('agentServerScopeMismatch'.tr());
+    }
     setState(() => _working = true);
     widget.onWorkingChanged(true);
     try {
@@ -731,6 +739,9 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
       AgentHostExecutor? executor;
       Server? targetServer;
       final serverId = approvedProposal.serverId;
+      if (!agentProposalMatchesServerScope(approvedProposal, widget.serverId)) {
+        throw StateError('agentServerScopeMismatch'.tr());
+      }
       if (serverId != null) {
         final server = servers
             .where((server) => server.id == serverId)
@@ -768,6 +779,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         hideServerAddresses: ref.read(hideServerAddressesProvider),
         reasoningEffort: _reasoning.effort,
         secretMiddleware: redactSecrets ? _secretMiddleware : null,
+        boundServerId: widget.serverId,
       );
       final cancelToken = AgentCancelToken();
       _activeToken = cancelToken;
@@ -914,12 +926,13 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
 
   List<AgentServerTarget> _serverTargets(List<Server> servers) => [
     for (final server in servers)
-      AgentServerTarget(
-        id: server.id,
-        name: server.name,
-        host: server.host,
-        username: server.username,
-      ),
+      if (widget.serverId == null || server.id == widget.serverId)
+        AgentServerTarget(
+          id: server.id,
+          name: server.name,
+          host: server.host,
+          username: server.username,
+        ),
   ];
 
   /// Drops the resources the draft no longer names, so an `@server` the reader
@@ -977,6 +990,9 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   /// prompt instead.
   Future<(List<AgentMcpToolTarget>, List<AgentSkillTarget>, String?)>
   _gatherCapabilities() async {
+    if (widget.serverId != null) {
+      return (const <AgentMcpToolTarget>[], const <AgentSkillTarget>[], null);
+    }
     final mcpTools = <AgentMcpToolTarget>[];
     final mcpErrors = <String>[];
     // The browser cannot spawn MCP server processes; skip them entirely so a
@@ -1266,13 +1282,19 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
       setState(() => _proposal = null);
       return;
     }
+    if (!agentProposalMatchesServerScope(proposal, widget.serverId)) {
+      throw StateError('agentServerScopeMismatch'.tr());
+    }
     final policy =
         ref.read(agentRunPolicyProvider).value ?? AgentRunPolicy.alwaysAsk;
-    final shouldAutoRun = switch (policy) {
-      AgentRunPolicy.alwaysApprove => true,
-      AgentRunPolicy.autoReview => proposal.safeToRun,
-      AgentRunPolicy.alwaysAsk => false,
-    };
+    final shouldAutoRun = widget.serverId != null
+        ? proposal.kind == AgentActionKind.readFile &&
+              policy != AgentRunPolicy.alwaysAsk
+        : switch (policy) {
+            AgentRunPolicy.alwaysApprove => true,
+            AgentRunPolicy.autoReview => proposal.safeToRun,
+            AgentRunPolicy.alwaysAsk => false,
+          };
     if (shouldAutoRun) {
       await _approve(proposal, true);
     } else {
@@ -1315,6 +1337,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
             title: _effectiveConversationTitle(snapshot),
             providerId: providerId,
             modelId: modelId,
+            serverId: widget.serverId,
             messages: [
               for (final message in snapshot)
                 AgentConversationMessage(
@@ -1384,6 +1407,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         .read(conversationStoreProvider)
         .conversation(id);
     if (!mounted || conversation == null) return;
+    if (conversation.serverId != widget.serverId) return;
     setState(() {
       _conversationEpoch++;
       _queuedPrompts.clear();
@@ -1505,8 +1529,12 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     builder: (sheetContext) => Consumer(
       builder: (context, sheetRef, _) {
         final conversations =
-            sheetRef.watch(agentConversationsProvider).asData?.value ??
-            const <AgentConversation>[];
+            (sheetRef.watch(agentConversationsProvider).asData?.value ??
+                    const <AgentConversation>[])
+                .where(
+                  (conversation) => conversation.serverId == widget.serverId,
+                )
+                .toList();
         final scheme = Theme.of(context).colorScheme;
         return StatefulBuilder(
           builder: (context, setSheetState) => SheetScaffold(
@@ -1678,13 +1706,17 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         ref.watch(agentProvidersProvider).asData?.value ??
         const <AgentProvider>[];
     final conversations =
-        ref.watch(agentConversationsProvider).asData?.value ??
-        const <AgentConversation>[];
+        (ref.watch(agentConversationsProvider).asData?.value ??
+                const <AgentConversation>[])
+            .where((conversation) => conversation.serverId == widget.serverId)
+            .toList();
     // What a draft can name with `@`: the servers it may act on, the snippets
     // it may run, and the enabled skills. Skills are watched, so one enabled
     // in another pane shows up here without reopening the chat.
     final mentionCandidates = _mentionCandidates(
-      servers: servers,
+      servers: widget.serverId == null
+          ? servers
+          : servers.where((server) => server.id == widget.serverId).toList(),
       snippets:
           ref.watch(scriptSnippetsProvider).asData?.value ??
           const <ScriptSnippet>[],
@@ -1763,40 +1795,69 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
               const SizedBox(width: 8),
             ],
           ),
-          body: widget.historyAsSheet
-              ? _buildChat(
-                  servers: servers,
-                  mcpServers: mcpServers,
-                  mentionCandidates: mentionCandidates,
-                  scheme: scheme,
-                  compact: compact,
-                  windowTokens: windowTokens,
-                )
-              : ResponsiveSidebar(
-                  isLeft: false,
-                  showSidebar: _showSidebar,
-                  sidebarWidth: 360,
-                  minWideSidebarWidth: 300,
-                  maxWideSidebarWidth: 400,
-                  minMainContentWidth: 480,
-                  // The pane's sheet, not the window paper: this chat lives inside a
-                  // panel, and the sidebar is a quiet edge of that same surface.
-                  sidebarBackgroundColor: Theme.of(context)
-                      .scaffoldBackgroundColor,
-                  sidebarElevation: 0,
-                  sidebarContent: _buildConversationSidebar(
-                    conversations: conversations,
-                    scheme: scheme,
+          body: Column(
+            children: [
+              if (widget.serverId != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 6,
                   ),
-                  mainContent: _buildChat(
-                    servers: servers,
-                    mcpServers: mcpServers,
-                    mentionCandidates: mentionCandidates,
-                    scheme: scheme,
-                    compact: compact,
-                    windowTokens: windowTokens,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'sidebarAgentTargetLabel'.tr(
+                        args: [
+                          servers
+                                  .where(
+                                    (server) => server.id == widget.serverId,
+                                  )
+                                  .firstOrNull
+                                  ?.name ??
+                              'agentServerGone'.tr(),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
+              Expanded(
+                child: widget.historyAsSheet
+                    ? _buildChat(
+                        servers: servers,
+                        mcpServers: mcpServers,
+                        mentionCandidates: mentionCandidates,
+                        scheme: scheme,
+                        compact: compact,
+                        windowTokens: windowTokens,
+                      )
+                    : ResponsiveSidebar(
+                        isLeft: false,
+                        showSidebar: _showSidebar,
+                        sidebarWidth: 360,
+                        minWideSidebarWidth: 300,
+                        maxWideSidebarWidth: 400,
+                        minMainContentWidth: 480,
+                        // The pane's sheet, not the window paper: this chat lives inside a
+                        // panel, and the sidebar is a quiet edge of that same surface.
+                        sidebarBackgroundColor: Theme.of(context)
+                            .scaffoldBackgroundColor,
+                        sidebarElevation: 0,
+                        sidebarContent: _buildConversationSidebar(
+                          conversations: conversations,
+                          scheme: scheme,
+                        ),
+                        mainContent: _buildChat(
+                          servers: servers,
+                          mcpServers: mcpServers,
+                          mentionCandidates: mentionCandidates,
+                          scheme: scheme,
+                          compact: compact,
+                          windowTokens: windowTokens,
+                        ),
+                      ),
+              ),
+            ],
+          ),
         );
       },
     );

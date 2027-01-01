@@ -1182,6 +1182,11 @@ class _WorkspaceTabBar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
     final topInset = MediaQuery.paddingOf(context).top;
+    final activeContent = tabs.selectedTab?.focusedPane?.tab;
+    final activeServer =
+        (ref.watch(serversProvider).asData?.value ?? const <Server>[])
+            .where((server) => server.id == activeContent?.serverId)
+            .firstOrNull;
 
     // The bar is the paper the tabs are cut from; the selected chip paints a
     // raised tone on it so the active document steps out of the row.
@@ -1210,6 +1215,17 @@ class _WorkspaceTabBar extends ConsumerWidget {
                     Expanded(
                       child: _WorkspaceTabStrip(tabs: tabs, compact: compact),
                     ),
+                    if (activeServer != null &&
+                        (activeContent is TerminalTab ||
+                            activeContent is ServerDetailTab))
+                      IconButton(
+                        tooltip: 'sidebarAgentForServer'.tr(
+                          args: [activeServer.name],
+                        ),
+                        icon: const Icon(Symbols.smart_toy, size: 20),
+                        onPressed: () =>
+                            openAgentForServer(context, ref, activeServer),
+                      ),
                     if (canShowSidebar)
                       FileDragHoverSwitch(
                         enabled: !sidebarVisible,
@@ -1797,6 +1813,7 @@ class _SessionTabBody extends ConsumerWidget {
       return AgentPage(
         key: key,
         tabId: tab.id,
+        serverId: (tab as AgentChatSessionTab).boundServerId,
         autofocus: autofocus,
         onTitleChanged: (title) => notifier.renameAgentChat(tab.id, title),
         onWorkingChanged: (working) =>

@@ -105,6 +105,7 @@ void main() {
     AgentReasoning reasoning, {
     AgentSecretMiddleware? secretMiddleware,
     http.Client Function()? httpClientFactory,
+    int? boundServerId,
   }) => SshAgentService(
     AgentConfiguration(
       providerId: 1,
@@ -116,6 +117,54 @@ void main() {
     reasoningEffort: reasoning.effort,
     secretMiddleware: secretMiddleware,
     httpClientFactory: httpClientFactory,
+    boundServerId: boundServerId,
+  );
+
+  test(
+    'server-bound request advertises one host and rejects another',
+    () async {
+      endpoint.scriptedResponses.add([
+        {
+          'choices': [
+            {
+              'delta': {
+                'tool_calls': [
+                  {
+                    'index': 0,
+                    'id': 'wrong-host',
+                    'type': 'function',
+                    'function': {
+                      'name': 'run_command',
+                      'arguments': jsonEncode({
+                        'server_id': 8,
+                        'command': 'hostname',
+                        'safe_to_run': true,
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+      final agent = service(AgentReasoning.modelDefault, boundServerId: 7);
+      final turn = await agent.request(
+        servers: const [
+          AgentServerTarget(id: 7, name: 'A', host: 'a', username: 'user'),
+        ],
+        prompt: 'Inspect this host',
+      );
+      final body = endpoint.bodies.single;
+      final system = (body['messages'] as List).first['content'] as String;
+      expect(system, contains('server_id 7'));
+      expect(
+        (body['tools'] as List).map((tool) => tool['function']['name']),
+        isNot(contains('create_snippet')),
+      );
+      expect(agentProposalMatchesServerScope(turn.proposal!, 7), isFalse);
+      expect(agentProposalMatchesServerScope(turn.proposal!, null), isTrue);
+    },
   );
 
   test(
