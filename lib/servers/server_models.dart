@@ -690,6 +690,7 @@ class ServerGpuStats {
     this.memoryUsedKb,
     this.memoryTotalKb,
     this.temperatureC,
+    this.powerWatts,
   });
 
   final int index;
@@ -698,6 +699,7 @@ class ServerGpuStats {
   final int? memoryUsedKb;
   final int? memoryTotalKb;
   final double? temperatureC;
+  final double? powerWatts;
 }
 
 /// One mounted filesystem's capacity snapshot (root, data volumes, network

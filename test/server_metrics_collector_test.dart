@@ -112,6 +112,19 @@ Disk D: 209715200 104857600 New Volume
     expect(gpus[0].temperatureC, 45);
     expect(gpus[1].index, 1);
     expect(gpus[1].temperatureC, isNull);
+    expect(gpus[0].powerWatts, isNull);
+  });
+
+  test('parses optional GPU power and unavailable sensors', () {
+    final gpus = parseNvidiaGpuMetricsOutput('''
+0, NVIDIA A100, 12.5, 1024, 40960, 45, 215.7
+1, NVIDIA A100, N/A, N/A, 40960, N/A, N/A
+''');
+
+    expect(gpus, hasLength(2));
+    expect(gpus[0].powerWatts, 215.7);
+    expect(gpus[1].powerWatts, isNull);
+    expect(gpus[1].utilizationPercent, isNull);
   });
 
   test('activity counters preserve direct Windows CPU utilization', () {

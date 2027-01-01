@@ -31,6 +31,7 @@ import 'port_forwarding_tab.dart';
 import 'privacy_preferences.dart';
 import 'runtime_monitoring_tab.dart';
 import 'server_connection_actions.dart';
+import 'server_gpu_section.dart';
 import 'server_models.dart';
 import 'server_providers.dart';
 import 'session_lookup.dart';
@@ -792,6 +793,13 @@ class _OverviewPanel extends StatelessWidget {
             systemInfo: systemInfo,
             sourceLabel: statsSourceLabel,
           ),
+        if (metricsEnabled && stats?.gpus.isNotEmpty == true) ...[
+          const SizedBox(height: 20),
+          ServerGpuSection(
+            key: ValueKey((server.id, statsSourceLabel)),
+            stats: stats!,
+          ),
+        ],
         const SizedBox(height: 20),
         _ServerQuickActions(
           server: server,

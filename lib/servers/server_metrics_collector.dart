@@ -75,7 +75,7 @@ sysctl -n vm.swapusage 2>/dev/null || true
 echo --DISK--
 df -Pk 2>/dev/null || true
 echo --GPU--
-nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true
+(nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || true
 echo --UPTIME--
 sysctl -n kern.boottime 2>/dev/null || true
 '""");
@@ -123,7 +123,10 @@ foreach ($disk in $disks) {
 }
 Write-Output '--GPU--'
 if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) {
-  & nvidia-smi.exe '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu' '--format=csv,noheader,nounits' 2>$null
+  & nvidia-smi.exe '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw' '--format=csv,noheader,nounits' 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    & nvidia-smi.exe '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu' '--format=csv,noheader,nounits' 2>$null
+  }
 }
 Write-Output '--UPTIME--'
 [int64](([DateTime]::UtcNow - $os.LastBootUpTime.ToUniversalTime()).TotalSeconds)
@@ -146,7 +149,7 @@ class LinuxProcfsMetricsCollector implements ServerMetricsCollector {
   Future<ServerStats?> collect(SSHClient client) async {
     final output = await _run(
       client,
-      "sh -c 'cat /proc/loadavg; echo --CPU--; getconf _NPROCESSORS_ONLN 2>/dev/null || nproc; echo --MEM--; cat /proc/meminfo; echo --DISK--; df -Pk; echo --GPU--; nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true; echo --UPTIME--; cut -d. -f1 /proc/uptime'",
+      "sh -c 'cat /proc/loadavg; echo --CPU--; getconf _NPROCESSORS_ONLN 2>/dev/null || nproc; echo --MEM--; cat /proc/meminfo; echo --DISK--; df -Pk; echo --GPU--; (nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || true; echo --UPTIME--; cut -d. -f1 /proc/uptime'",
     );
     final sections = output.split('--CPU--');
     if (sections.length != 2) return null;
@@ -260,6 +263,7 @@ List<ServerGpuStats> parseNvidiaGpuMetricsOutput(String output) {
         memoryUsedKb: memoryKb(fields[3]),
         memoryTotalKb: memoryKb(fields[4]),
         temperatureC: double.tryParse(fields[5]),
+        powerWatts: fields.length > 6 ? double.tryParse(fields[6]) : null,
       ),
     );
   }
