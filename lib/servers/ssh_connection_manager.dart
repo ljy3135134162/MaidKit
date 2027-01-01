@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:maid_kit/containers/container_models.dart';
 import 'package:maid_kit/data/local/app_database.dart';
 import 'package:maid_kit/platform/network_ping.dart';
+
 import 'activity_models.dart';
 import 'crontab_models.dart';
 import 'maidcafe_debug.dart';
@@ -18,6 +19,7 @@ import 'package_models.dart';
 import 'port_forwarding_models.dart';
 import 'runtime_metrics_collector.dart';
 import 'server_metrics_collector.dart';
+import 'pve_vm_detection.dart';
 import 'server_models.dart';
 import 'ssh_agent_client.dart';
 import 'ssh_proxy_connect.dart';
@@ -40,21 +42,21 @@ typedef HostKeyApproval = Future<bool> Function(HostKeyPrompt prompt);
 /// Returning null aborts the challenge, which lets the client skip to the next
 /// authentication method. The returned list must line up with
 /// [AuthChallenge.prompts].
-typedef AuthChallengeApproval =
-    Future<List<String>?> Function(AuthChallenge challenge);
+typedef AuthChallengeApproval = Future<List<String>?> Function(
+  AuthChallenge challenge,
+);
 
 /// Dials and authenticates one SSH client. Tests inject a fake to observe the
 /// session requests a terminal makes, in order.
-typedef SshClientConnector =
-    Future<SSHClient> Function(
-      Server server,
-      ServerCredential credential,
-      HostKeyApproval approve, {
-      String? knownHostKeyFingerprint,
-      void Function(String? methods)? onAuthMethods,
-      AuthChallengeApproval? approveAuth,
-      ServerProxy? proxy,
-    });
+typedef SshClientConnector = Future<SSHClient> Function(
+  Server server,
+  ServerCredential credential,
+  HostKeyApproval approve, {
+  String? knownHostKeyFingerprint,
+  void Function(String? methods)? onAuthMethods,
+  AuthChallengeApproval? approveAuth,
+  ServerProxy? proxy,
+});
 
 class SshConnectionManager {
   SshConnectionManager(
@@ -1708,9 +1710,8 @@ fi
       sudoPassword: sudoPassword,
       onOutput: onOutput,
     );
-    final match = RegExp(
-      RegExp.escape(databaseBackupPathMarker) + r'(\S+)',
-    ).firstMatch(output);
+    final match = RegExp(RegExp.escape(databaseBackupPathMarker) + r'(\S+)')
+        .firstMatch(output);
     if (match == null) {
       throw StateError('Backup finished but the saved path was not reported.');
     }
@@ -2651,8 +2652,7 @@ echo '---MAIDKIT-DB-END---'
       return const FirewallStatus(
         backend: FirewallBackend.none,
         active: false,
-        error:
-            'No supported firewall tool was found (ufw, firewalld, nft, iptables).',
+        error: 'No supported firewall tool was found (ufw, firewalld, nft, iptables).',
       );
     });
   }
@@ -4699,9 +4699,8 @@ fi
   }
 
   int? _parseHumanSize(String raw) {
-    final match = RegExp(
-      r'^\s*([\d.]+)\s*([A-Za-z]+)?\s*$',
-    ).firstMatch(raw.trim());
+    final match = RegExp(r'^\s*([\d.]+)\s*([A-Za-z]+)?\s*$')
+        .firstMatch(raw.trim());
     if (match == null) return null;
     final value = double.tryParse(match.group(1)!);
     if (value == null) return null;
@@ -4746,8 +4745,7 @@ fi
     PackageManager.yum =>
       'yum -q check-update 2>/dev/null | awk \'NF >= 3 {print \$1}\'',
     PackageManager.pacman => 'pacman -Qu 2>/dev/null | awk \'{print \$1}\'',
-    PackageManager.zypper =>
-      'zypper --non-interactive list-updates 2>/dev/null | awk \'/^v / {print \$3}\'',
+    PackageManager.zypper => 'zypper --non-interactive list-updates 2>/dev/null | awk \'/^v / {print \$3}\'',
     PackageManager.apk => 'apk version -l "<" 2>/dev/null | cut -d" " -f1',
     PackageManager.xbps =>
       'xbps-install -Mun 2>/dev/null | awk \'{print \$1}\'',
@@ -4776,8 +4774,7 @@ fi
         .map(_shellSingleQuote)
         .join(' ');
     final check = switch (manager) {
-      PackageManager.apt =>
-        "dpkg-query -W -f='\${db:Status-Status}' \$package 2>/dev/null | grep -qx installed",
+      PackageManager.apt => "dpkg-query -W -f='\${db:Status-Status}' \$package 2>/dev/null | grep -qx installed",
       PackageManager.dnf ||
       PackageManager.yum ||
       PackageManager.zypper => 'rpm -q \$package >/dev/null 2>&1',
@@ -5046,6 +5043,9 @@ uname -r
       _sessions[server.id] = client;
       _sessionJumpHosts[server.id] = server.jumpHostServerId;
       _set(_states[server.id]!.copyWith(status: SessionStatus.connected));
+      if (_metricsEnabled()) {
+        unawaited(PveVmDetection.detect(client).catchError((_) => false));
+      }
       onConnected?.call(server);
       // Listen before issuing probes: a transport can fail while the first
       // command is being opened, and [SSHClient.done] completes with that
@@ -5755,9 +5755,8 @@ $os.Version
 String? _webServerVersion(String output) {
   final text = output.trim();
   if (text.isEmpty) return null;
-  final match = RegExp(
-    r'(?:nginx/|caddy\s+|^v?)(\d+\.\d+(?:\.\d+)?)',
-  ).firstMatch(text);
+  final match = RegExp(r'(?:nginx/|caddy\s+|^v?)(\d+\.\d+(?:\.\d+)?)')
+      .firstMatch(text);
   if (match != null) return match.group(1);
   return text.split(RegExp(r'\s+')).first;
 }

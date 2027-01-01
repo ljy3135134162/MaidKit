@@ -437,6 +437,7 @@ class SshAgentService {
     this.reasoningEffort,
     this.secretMiddleware,
     this.boundServerId,
+    this.readOnlyContext,
     http.Client Function()? httpClientFactory,
   }) : _personality = personality.trim(),
        _uiLanguage = uiLanguage.trim().isEmpty ? 'en' : uiLanguage.trim(),
@@ -460,6 +461,10 @@ class SshAgentService {
   /// tool calls.
   final AgentSecretMiddleware? secretMiddleware;
   final int? boundServerId;
+
+  /// When present, this conversation can answer from this snapshot only.
+  /// Host actions and all other tool schemas are disabled in the service.
+  final String? readOnlyContext;
 
   static final _safeToRunProperty = OpenAIFunctionProperty.boolean(
     name: 'safe_to_run',
@@ -526,14 +531,16 @@ class SshAgentService {
   List<Map<String, dynamic>> _toolSchemas(
     List<AgentMcpToolTarget> mcpTools,
     List<AgentSkillTarget> skills,
-  ) => [
-    for (final tool in _tools)
-      if (boundServerId == null || tool.function.name != 'create_snippet')
-        tool.toMap(),
-    if (mcpTools.isNotEmpty)
-      for (final tool in mcpTools) tool.toOpenAiToolMap(),
-    if (skills.isNotEmpty) _getSkillTool.toMap(),
-  ];
+  ) => readOnlyContext != null
+      ? const []
+      : [
+          for (final tool in _tools)
+            if (boundServerId == null || tool.function.name != 'create_snippet')
+              tool.toMap(),
+          if (mcpTools.isNotEmpty)
+            for (final tool in mcpTools) tool.toOpenAiToolMap(),
+          if (skills.isNotEmpty) _getSkillTool.toMap(),
+        ];
 
   static final _getSkillTool = OpenAIToolModel(
     type: 'function',
@@ -607,6 +614,9 @@ class SshAgentService {
     void Function(String text)? onText,
     AgentCancelToken? cancelToken,
   }) async {
+    if (readOnlyContext != null) {
+      throw StateError('Read-only VM conversations cannot execute tools');
+    }
     final assistant = proposal.assistantMessage.toMap();
     final reasoningContent = proposal.reasoningContent;
     if (reasoningContent != null && reasoningContent.isNotEmpty) {
@@ -644,6 +654,9 @@ class SshAgentService {
     final message = result.message;
     final text = message.content?.map((item) => item.text ?? '').join().trim();
     final calls = message.toolCalls;
+    if (readOnlyContext != null && calls != null && calls.isNotEmpty) {
+      throw StateError('Read-only VM conversation received a tool call');
+    }
     if (calls == null || calls.isEmpty) {
       return AgentTurn(
         text: text,
@@ -695,13 +708,18 @@ class SshAgentService {
     String? snippetScript,
     AgentCancelToken? cancelToken,
     AgentExecutionSink? sink,
-  }) => executeProposal(
-    client,
-    proposal,
-    snippetScript: snippetScript,
-    cancelToken: cancelToken,
-    sink: sink,
-  );
+  }) {
+    if (readOnlyContext != null) {
+      throw StateError('Read-only VM conversations cannot execute tools');
+    }
+    return executeProposal(
+      client,
+      proposal,
+      snippetScript: snippetScript,
+      cancelToken: cancelToken,
+      sink: sink,
+    );
+  }
 
   /// Runs the remote half of [proposal] over [client]. Shared by the chat page
   /// and the local MCP server so both entry points execute actions identically.
@@ -901,6 +919,15 @@ class SshAgentService {
     List<AgentSkillTarget> skills,
     String? mcpUnavailable,
   ) {
+    if (readOnlyContext case final context?) {
+      return 'You are a read-only virtual-machine monitoring assistant. '
+          'Respond in the user\'s current UI language: $_uiLanguage. '
+          'Answer only from the monitoring snapshot below. '
+          'Do not claim to have accessed the VM, host, files, or live services. '
+          'If the snapshot does not contain the answer, say the information '
+          'is unavailable. You cannot execute actions or fetch more data.\n\n'
+          '$context';
+    }
     final mcpSection = mcpTools.isEmpty
         ? ''
         : '\nConnected MCP servers expose extra tools:\n'
@@ -969,7 +996,7 @@ Use tools to inspect or make the requested remote change. You can save reusable 
         // Sent only when a level was chosen: a model that does not know the
         // field refuses the turn, so the untouched state leaves it out.
         if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
-        'tools': toolSchemas,
+        if (toolSchemas.isNotEmpty) 'tools': toolSchemas,
         'messages': outboundMessages,
       });
       http.StreamedResponse response;

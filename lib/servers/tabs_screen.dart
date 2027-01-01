@@ -1814,6 +1814,9 @@ class _SessionTabBody extends ConsumerWidget {
         key: key,
         tabId: tab.id,
         serverId: (tab as AgentChatSessionTab).boundServerId,
+        vmid: (tab as AgentChatSessionTab).boundVmId,
+        confirmVmOnOpen: (tab as AgentChatSessionTab).boundVmId != null,
+        onKeepCurrent: () => unawaited(notifier.closeTab(tab.id)),
         autofocus: autofocus,
         onTitleChanged: (title) => notifier.renameAgentChat(tab.id, title),
         onWorkingChanged: (working) =>

@@ -62,6 +62,7 @@ import 'vault_file_storage.dart';
 import 'workspace_restore_preferences.dart';
 import 'workspace_snapshot.dart';
 import 'workspace_snapshot_store.dart';
+import 'pve_vm_preview_cache.dart';
 
 /// The current vault's label (or file name), sanitized for use in exported
 /// file names. Falls back to "vault" when no vault is active or the label is
@@ -1180,6 +1181,10 @@ class ConnectOnStartupNotifier extends Notifier<bool> {
 /// Reads and writes the persisted "last session" workspace snapshot.
 final workspaceSnapshotStoreProvider = Provider<WorkspaceSnapshotStore>((ref) {
   return WorkspaceSnapshotStore(ref.watch(databaseProvider));
+});
+
+final pveVmPreviewCacheProvider = Provider<PveVmPreviewCache>((ref) {
+  return PveVmPreviewCache(ref.watch(databaseProvider));
 });
 
 /// Live view of the persisted snapshot, so the dashboard can show the

@@ -1,12 +1,12 @@
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:island_ui_foundation/island_ui_foundation.dart';
 import 'package:material_symbols_icons/symbols.dart';
-import 'package:styled_widget/styled_widget.dart';
 import 'package:super_context_menu/super_context_menu.dart';
 
 import 'package:maid_kit/data/local/app_database.dart';
@@ -28,11 +28,17 @@ import 'database_management_tab.dart';
 import 'firewall_tab.dart';
 import 'package_management_tab.dart';
 import 'port_forwarding_tab.dart';
+import 'pve_agent_selection.dart';
+import 'pve_vm_guest_reader.dart';
+import 'pve_vm_detection.dart';
+import 'pve_vm_monitor.dart';
+import 'pve_vm_preview_cache.dart';
+import 'pve_vm_section.dart';
 import 'privacy_preferences.dart';
 import 'runtime_monitoring_tab.dart';
 import 'server_connection_actions.dart';
-import 'server_gpu_section.dart';
 import 'server_models.dart';
+import 'server_inspector_tab_button.dart';
 import 'server_providers.dart';
 import 'session_lookup.dart';
 import 'systemd_tab.dart';
@@ -70,6 +76,21 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
   late final FocusedServerNotifier _focusedServerNotifier;
   late final WorkspaceSidebarNotifier _sidebarNotifier;
   var _refreshing = false;
+  var _pveRefreshing = false;
+  PveVmMonitor? _pveMonitor;
+  PveVmGuestReader? _pveGuestReader;
+  SSHClient? _pveClient;
+  List<PveVmSnapshot>? _pveVms;
+  String? _pveErrorKey;
+  var _pveLoading = false;
+  PveVmPreviewRecord? _cachedPvePreviews;
+  String? _loadedPveCacheKey;
+  var _pveCacheGeneration = 0;
+  var _pveCachedUpdateFailed = false;
+  DateTime? _lastPveRefresh;
+  int? _selectedPveVmid;
+  String? _pveSourceTabId;
+  String? _pveSourcePaneId;
   var _hasLoadedProcesses = false;
   late int _activeTabIndex;
   late final MaidCafeSessionRegistry _sessionRegistry;
@@ -129,6 +150,15 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _focusedServerNotifier.focus(widget.server.id);
+        final client = ref
+            .read(connectionManagerProvider)
+            .clientFor(widget.server.id);
+        if (client != null &&
+            ref.read(serverMetricsEnabledProvider) &&
+            tabVisible) {
+          unawaited(_loadPveCache());
+          unawaited(_refreshPve(client, force: true));
+        }
       }
     });
     _startRefreshTimer(ref.read(focusedServerRefreshIntervalProvider));
@@ -138,6 +168,58 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     ) {
       _startRefreshTimer(interval);
     });
+    ref.listenManual<bool>(serverMetricsEnabledProvider, (_, enabled) {
+      if (!enabled) {
+        _markSelectedPveUnavailable();
+        _lastPveRefresh = null;
+        if (mounted) {
+          setState(() {
+            _pveVms = null;
+            _pveErrorKey = null;
+          });
+        }
+      } else if (tabVisible) {
+        final client = ref
+            .read(connectionManagerProvider)
+            .clientFor(widget.server.id);
+        if (client != null) {
+          unawaited(_loadPveCache());
+          unawaited(_refreshPve(client, force: true));
+        }
+      }
+    });
+    ref.listenManual<AsyncValue<List<SshSessionInfo>>>(sessionsProvider, (
+      _,
+      _,
+    ) {
+      final client = ref
+          .read(connectionManagerProvider)
+          .clientFor(widget.server.id);
+      if (client == null) {
+        _markSelectedPveUnavailable();
+        _lastPveRefresh = null;
+        if (mounted) {
+          setState(() {
+            _pveVms = null;
+            _pveErrorKey = null;
+          });
+        }
+      } else if (!identical(client, _pveClient) &&
+          mounted &&
+          tabVisible &&
+          ref.read(serverMetricsEnabledProvider)) {
+        unawaited(_loadPveCache());
+        unawaited(_refreshPve(client, force: true));
+      }
+    });
+    ref.listenManual<AsyncValue<List<Server>>>(serversProvider, (_, _) {
+      if (mounted &&
+          ref.read(serverMetricsEnabledProvider) &&
+          ref.read(connectionManagerProvider).clientFor(widget.server.id) !=
+              null) {
+        unawaited(_loadPveCache());
+      }
+    });
   }
 
   @override
@@ -145,6 +227,20 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     final sidebar = _sidebarNotifier;
     final detailServerId = widget.server.id;
     Future.microtask(() => sidebar.clearAgentOrigin(detailServerId));
+    final selectedVmid = _selectedPveVmid;
+    if (selectedVmid != null) {
+      final selection = ref.read(pveAgentSelectionProvider.notifier);
+      final sourceTabId = _pveSourceTabId;
+      final sourcePaneId = _pveSourcePaneId;
+      Future.microtask(
+        () => selection.markUnavailable(
+          detailServerId,
+          selectedVmid,
+          sourceTabId: sourceTabId,
+          sourcePaneId: sourcePaneId,
+        ),
+      );
+    }
     _refreshTimer?.cancel();
     _closeProcessesSse();
     _closeRuntimesSse();
@@ -161,6 +257,121 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(covariant ServerDetailPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.server.id == widget.server.id) return;
+    if (_selectedPveVmid case final vmid?) {
+      final selection = ref.read(pveAgentSelectionProvider.notifier);
+      final sourceTabId = _pveSourceTabId;
+      final sourcePaneId = _pveSourcePaneId;
+      Future.microtask(
+        () => selection.markUnavailable(
+          oldWidget.server.id,
+          vmid,
+          sourceTabId: sourceTabId,
+          sourcePaneId: sourcePaneId,
+        ),
+      );
+    }
+    _pveMonitor = null;
+    _pveGuestReader = null;
+    _pveClient = null;
+    _pveVms = null;
+    _pveErrorKey = null;
+    _pveLoading = false;
+    _cachedPvePreviews = null;
+    _loadedPveCacheKey = null;
+    _pveCacheGeneration++;
+    _pveCachedUpdateFailed = false;
+    _lastPveRefresh = null;
+    _selectedPveVmid = null;
+    _pveSourceTabId = null;
+    _pveSourcePaneId = null;
+  }
+
+  void _onPveSelection(PveVmSnapshot? vm) {
+    _selectedPveVmid = vm?.vmid;
+    final notifier = ref.read(pveAgentSelectionProvider.notifier);
+    final selectedTab = ref.read(terminalTabsProvider).selectedTab;
+    if (vm == null) {
+      notifier.clearSelection(
+        widget.server.id,
+        sourceTabId: _pveSourceTabId,
+        sourcePaneId: _pveSourcePaneId,
+      );
+      _pveSourceTabId = null;
+      _pveSourcePaneId = null;
+      return;
+    }
+    _pveSourceTabId = selectedTab?.id;
+    _pveSourcePaneId = selectedTab?.focusedPaneId;
+    notifier.setSelection(
+      widget.server.id,
+      vm.vmid,
+      vm,
+      sourceTabId: selectedTab?.id,
+      sourcePaneId: selectedTab?.focusedPaneId,
+    );
+    if (vm.detailsPending) {
+      notifier.markUnavailable(
+        widget.server.id,
+        vm.vmid,
+        sourceTabId: _pveSourceTabId,
+        sourcePaneId: _pveSourcePaneId,
+      );
+    }
+  }
+
+  void _markSelectedPveUnavailable() {
+    if (_selectedPveVmid case final vmid?) {
+      ref
+          .read(pveAgentSelectionProvider.notifier)
+          .markUnavailable(
+            widget.server.id,
+            vmid,
+            sourceTabId: _pveSourceTabId,
+            sourcePaneId: _pveSourcePaneId,
+          );
+    }
+  }
+
+  Server _currentPveServer() {
+    final rows = ref.read(serversProvider).asData?.value;
+    return rows?.where((server) => server.id == widget.server.id).firstOrNull ??
+        widget.server;
+  }
+
+  Future<void> _loadPveCache() async {
+    if (!mounted ||
+        !ref.read(serverMetricsEnabledProvider) ||
+        ref.read(connectionManagerProvider).clientFor(widget.server.id) ==
+            null) {
+      return;
+    }
+    final cache = ref.read(pveVmPreviewCacheProvider);
+    final server = _currentPveServer();
+    final key = cache.keyFor(server);
+    if (key == null || key == _loadedPveCacheKey) return;
+    _loadedPveCacheKey = key;
+    final generation = ++_pveCacheGeneration;
+    PveVmPreviewRecord? record;
+    try {
+      record = await cache.load(server);
+    } catch (_) {
+      if (generation == _pveCacheGeneration) _loadedPveCacheKey = null;
+      return;
+    }
+    if (!mounted ||
+        generation != _pveCacheGeneration ||
+        widget.server.id != server.id ||
+        !ref.read(serverMetricsEnabledProvider) ||
+        ref.read(connectionManagerProvider).clientFor(server.id) == null) {
+      return;
+    }
+    if (_pveVms == null) setState(() => _cachedPvePreviews = record);
+  }
+
   void _startRefreshTimer(Duration interval) {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(interval, (_) {
@@ -174,7 +385,15 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
   @override
   void onTabVisibilityChanged(bool visible) {
     // Fresh numbers on return, instead of waiting out a whole interval.
-    if (visible) unawaited(_refresh());
+    if (visible) {
+      final client = ref
+          .read(connectionManagerProvider)
+          .clientFor(widget.server.id);
+      if (client != null && ref.read(serverMetricsEnabledProvider)) {
+        unawaited(_refreshPve(client, force: true));
+      }
+      unawaited(_refresh());
+    }
   }
 
   /// Whether a failed daemon read can fall back to SSH here. The daemon leads
@@ -378,6 +597,9 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     if (_refreshing) return;
     final metricsEnabled = ref.read(serverMetricsEnabledProvider);
     final manager = ref.read(connectionManagerProvider);
+    if (!metricsEnabled || manager.clientFor(widget.server.id) == null) {
+      _markSelectedPveUnavailable();
+    }
     _refreshing = true;
     try {
       // Statistics: the daemon leads whenever this client has a route to it —
@@ -397,6 +619,9 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
       // because a second exec would collect a copy nothing reads. Without a
       // session there is nothing here to refresh.
       if (metricsEnabled && manager.clientFor(widget.server.id) != null) {
+        unawaited(
+          _refreshPve(manager.clientFor(widget.server.id), force: force),
+        );
         await manager.refreshServerInfo(widget.server);
       }
       if (_activeTabIndex == _processesTabIndex) {
@@ -441,6 +666,187 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
       }
     } finally {
       _refreshing = false;
+    }
+  }
+
+  Future<void> _refreshPve(SSHClient? client, {required bool force}) async {
+    if (client == null || !tabVisible || _pveRefreshing) return;
+    final serverId = widget.server.id;
+    final manager = ref.read(connectionManagerProvider);
+    bool canCollect() =>
+        mounted &&
+        tabVisible &&
+        widget.server.id == serverId &&
+        ref.read(serverMetricsEnabledProvider) &&
+        identical(manager.clientFor(serverId), client);
+    if (!canCollect()) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastPveRefresh != null &&
+        now.difference(_lastPveRefresh!) < const Duration(seconds: 15)) {
+      return;
+    }
+    _lastPveRefresh = now;
+    _pveRefreshing = true;
+    if (!identical(client, _pveClient)) {
+      _pveClient = client;
+      final cacheKey = ref
+          .read(pveVmPreviewCacheProvider)
+          .keyFor(_currentPveServer());
+      if (_loadedPveCacheKey != null && cacheKey != _loadedPveCacheKey) {
+        _cachedPvePreviews = null;
+        _loadedPveCacheKey = null;
+        _pveCacheGeneration++;
+      }
+      _pveVms = null;
+      _pveErrorKey = null;
+      _pveMonitor = PveVmMonitor(
+        runCommand: (command) => runPveCommand(client, command),
+        canCollect: canCollect,
+        detectPve: () => PveVmDetection.detect(client),
+        serverId: serverId,
+      );
+      _pveGuestReader = PveVmGuestReader(
+        serverId: serverId,
+        runCommand: (command) => runPveCommand(client, command),
+        canRead: (vmid) =>
+            canCollect() &&
+            _selectedPveVmid == vmid &&
+            (_pveVms?.any(
+                  (vm) =>
+                      vm.vmid == vmid &&
+                      vm.running &&
+                      !vm.detailsPending &&
+                      vm.guestAgentEnabled,
+                ) ??
+                false),
+      );
+    }
+    final monitor = _pveMonitor!;
+    void detected() {
+      if (!canCollect() || !identical(monitor, _pveMonitor)) return;
+      if (_pveVms == null && !_pveLoading) {
+        setState(() => _pveLoading = true);
+      }
+    }
+
+    void publish(List<PveVmSnapshot> vms) {
+      if (!canCollect() || !identical(monitor, _pveMonitor)) return;
+      final previous = {
+        for (final vm in _pveVms ?? const <PveVmSnapshot>[]) vm.vmid: vm,
+      };
+      final visible = [
+        for (final vm in vms)
+          if (vm.detailsPending && previous[vm.vmid]?.detailsPending == false)
+            vm.withPendingPreview(previous[vm.vmid]!)
+          else
+            vm,
+      ];
+      setState(() {
+        _pveVms = visible;
+        _pveErrorKey = null;
+        _pveLoading = false;
+        _pveCachedUpdateFailed = false;
+      });
+      if (_selectedPveVmid case final vmid?) {
+        final selected = vms.where((vm) => vm.vmid == vmid).firstOrNull;
+        final notifier = ref.read(pveAgentSelectionProvider.notifier);
+        if (selected == null || selected.detailsPending) {
+          notifier.markUnavailable(
+            serverId,
+            vmid,
+            sourceTabId: _pveSourceTabId,
+            sourcePaneId: _pveSourcePaneId,
+          );
+        } else {
+          notifier.updateSnapshot(
+            serverId,
+            vmid,
+            selected,
+            sourceTabId: _pveSourceTabId,
+            sourcePaneId: _pveSourcePaneId,
+          );
+        }
+      }
+    }
+
+    try {
+      final vms = await monitor.collect(
+        onDetected: detected,
+        onPartial: publish,
+      );
+      if (!canCollect() || !identical(monitor, _pveMonitor)) {
+        return;
+      }
+      if (vms == null) {
+        if (monitor.pveDetected) {
+          setState(() {
+            _pveVms = null;
+            _pveErrorKey = 'pveMonitorUnavailable';
+            _pveCachedUpdateFailed = true;
+          });
+        } else {
+          ++_pveCacheGeneration;
+          setState(() {
+            _pveVms = null;
+            _pveErrorKey = null;
+            _cachedPvePreviews = null;
+            _loadedPveCacheKey = null;
+            _pveCachedUpdateFailed = false;
+          });
+          unawaited(
+            ref
+                .read(pveVmPreviewCacheProvider)
+                .clearServer(serverId)
+                .catchError((Object _) {}),
+          );
+        }
+        _markSelectedPveUnavailable();
+      } else {
+        publish(vms);
+        final server = _currentPveServer();
+        final cache = ref.read(pveVmPreviewCacheProvider);
+        final cacheKey = cache.keyFor(server);
+        if (cacheKey != null && vms.every((vm) => !vm.detailsPending)) {
+          _loadedPveCacheKey = cacheKey;
+          _cachedPvePreviews = PveVmPreviewRecord(
+            vms.take(500).map(PveVmPreview.fromSnapshot).toList(),
+            DateTime.now(),
+          );
+          unawaited(cache.save(server, vms).catchError((Object _) {}));
+        }
+      }
+    } on PveMonitorException catch (error) {
+      if (!canCollect() || !identical(monitor, _pveMonitor)) {
+        return;
+      }
+      if (monitor.pveDetected) {
+        setState(() {
+          _pveVms = null;
+          _pveErrorKey = error.messageKey;
+          _pveCachedUpdateFailed = true;
+        });
+        _markSelectedPveUnavailable();
+      }
+    } on PveCollectionCancelled {
+      return;
+    } catch (_) {
+      if (!canCollect() || !identical(monitor, _pveMonitor)) {
+        return;
+      }
+      if (monitor.pveDetected) {
+        setState(() {
+          _pveVms = null;
+          _pveErrorKey = 'pveMonitorUnavailable';
+          _pveCachedUpdateFailed = true;
+        });
+        _markSelectedPveUnavailable();
+      }
+    } finally {
+      _pveRefreshing = false;
+      if (mounted && identical(monitor, _pveMonitor)) {
+        setState(() => _pveLoading = false);
+      }
     }
   }
 
@@ -544,6 +950,19 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
     // are the fallback for a host whose daemon does not answer. With the
     // app-wide switch off nothing is collected, so no reading is shown.
     final metricsEnabled = ref.watch(serverMetricsEnabledProvider);
+    final cache = metricsEnabled && connected
+        ? ref.watch(pveVmPreviewCacheProvider)
+        : null;
+    final currentServerRows = ref.watch(serversProvider).asData?.value;
+    final currentServer =
+        currentServerRows
+            ?.where((server) => server.id == widget.server.id)
+            .firstOrNull ??
+        widget.server;
+    final cacheIdentityMatches =
+        cache != null &&
+        _loadedPveCacheKey != null &&
+        cache.keyFor(currentServer) == _loadedPveCacheKey;
     final daemonStats = metricsEnabled
         ? ref.watch(maidCafeStatsProvider)[widget.server.id]
         : null;
@@ -569,6 +988,33 @@ class _ServerDetailPageState extends ConsumerState<ServerDetailPage>
                 'maidCafeTransportGrpcOverSsh'.tr(),
             }
           : null,
+      pveVms:
+          metricsEnabled &&
+              connected &&
+              identical(
+                ref.read(connectionManagerProvider).clientFor(widget.server.id),
+                _pveClient,
+              )
+          ? _pveVms
+          : null,
+      pveErrorKey:
+          metricsEnabled &&
+              connected &&
+              identical(
+                ref.read(connectionManagerProvider).clientFor(widget.server.id),
+                _pveClient,
+              )
+          ? _pveErrorKey
+          : null,
+      pveGuestReader: metricsEnabled && connected ? _pveGuestReader : null,
+      pveLoading: metricsEnabled && connected && _pveLoading,
+      cachedPvePreviews:
+          metricsEnabled && connected && _pveVms == null && cacheIdentityMatches
+          ? _cachedPvePreviews
+          : null,
+      cachedPveUpdateFailed: _pveCachedUpdateFailed,
+      onPveSelection: _onPveSelection,
+      selectedPveVmid: _selectedPveVmid,
       processes: _processes,
       runtimes: _runtimeSnapshot,
       runtimesDataSource: _runtimesDataSource,
@@ -642,12 +1088,20 @@ class _DetailWorkspace extends StatelessWidget {
     required this.onRefreshProcesses,
     required this.onRefreshRuntimes,
     required this.onTabChanged,
+    required this.onPveSelection,
+    required this.selectedPveVmid,
     required this.initialTab,
     required this.initialComposeProject,
     required this.metricsEnabled,
     this.stats,
     this.systemInfo,
     this.statsSourceLabel,
+    this.pveVms,
+    this.pveErrorKey,
+    this.pveGuestReader,
+    this.pveLoading = false,
+    this.cachedPvePreviews,
+    this.cachedPveUpdateFailed = false,
   });
 
   final Server server;
@@ -661,6 +1115,8 @@ class _DetailWorkspace extends StatelessWidget {
   final Future<void> Function() onRefreshProcesses;
   final Future<void> Function() onRefreshRuntimes;
   final ValueChanged<int> onTabChanged;
+  final ValueChanged<PveVmSnapshot?> onPveSelection;
+  final int? selectedPveVmid;
   final int initialTab;
   final String? initialComposeProject;
 
@@ -677,6 +1133,12 @@ class _DetailWorkspace extends StatelessWidget {
 
   /// Names the transport behind [stats] when it is not the SSH default.
   final String? statsSourceLabel;
+  final List<PveVmSnapshot>? pveVms;
+  final String? pveErrorKey;
+  final PveVmGuestReader? pveGuestReader;
+  final bool pveLoading;
+  final PveVmPreviewRecord? cachedPvePreviews;
+  final bool cachedPveUpdateFailed;
 
   @override
   Widget build(BuildContext context) {
@@ -690,6 +1152,13 @@ class _DetailWorkspace extends StatelessWidget {
       onConnect: onConnect,
     );
     final inspector = _InspectorTabs(
+      gpuStats: metricsEnabled
+          ? (stats?.gpus.isNotEmpty == true
+                ? stats
+                : session?.stats?.gpus.isNotEmpty == true
+                ? session!.stats
+                : null)
+          : null,
       connected: connected,
       connectionError: session?.error,
       processes: processes,
@@ -704,43 +1173,26 @@ class _DetailWorkspace extends StatelessWidget {
       initialTab: initialTab,
       initialComposeProject: initialComposeProject,
     );
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        if (constraints.maxWidth < 900) {
-          return ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              _PanelSurface(padding: const EdgeInsets.all(16), child: overview),
-              const SizedBox(height: 16),
-              SizedBox(height: 560, child: _PanelSurface(child: inspector)),
-            ],
-          );
-        }
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(
-              width: 360,
-              child: ListView(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                children: [
-                  _PanelSurface(
-                    padding: const EdgeInsets.all(16),
-                    child: overview,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: _PanelSurface(child: inspector),
-              ),
-            ),
-          ],
-        ).padding(horizontal: 24);
-      },
+    return PveVmWorkspace(
+      key: ValueKey((
+        server.id,
+        server.host,
+        server.port,
+        server.hostKeyFingerprint,
+      )),
+      hostOverview: _PanelSurface(
+        padding: const EdgeInsets.all(16),
+        child: overview,
+      ),
+      hostMain: _PanelSurface(child: inspector),
+      vms: pveVms,
+      errorKey: pveErrorKey,
+      guestReader: pveGuestReader,
+      loading: pveLoading,
+      cachedPreviews: cachedPvePreviews,
+      cachedUpdateFailed: cachedPveUpdateFailed,
+      initialSelectedVmid: selectedPveVmid,
+      onSelectionChanged: onPveSelection,
     );
   }
 }
@@ -793,13 +1245,6 @@ class _OverviewPanel extends StatelessWidget {
             systemInfo: systemInfo,
             sourceLabel: statsSourceLabel,
           ),
-        if (metricsEnabled && stats?.gpus.isNotEmpty == true) ...[
-          const SizedBox(height: 20),
-          ServerGpuSection(
-            key: ValueKey((server.id, statsSourceLabel)),
-            stats: stats!,
-          ),
-        ],
         const SizedBox(height: 20),
         _ServerQuickActions(
           server: server,
@@ -1030,6 +1475,7 @@ class _SpecificationRow extends StatelessWidget {
 
 class _InspectorTabs extends StatefulWidget {
   const _InspectorTabs({
+    this.gpuStats,
     required this.connected,
     required this.connectionError,
     required this.processes,
@@ -1046,6 +1492,7 @@ class _InspectorTabs extends StatefulWidget {
   });
 
   final bool connected;
+  final ServerStats? gpuStats;
   final String? connectionError;
   final AsyncValue<List<ServerProcess>> processes;
   final AsyncValue<RuntimeSnapshot> runtimes;
@@ -1161,14 +1608,14 @@ class _InspectorTabsState extends State<_InspectorTabs> {
               child: Row(
                 children: [
                   for (final index in primary)
-                    _InspectorTabButton(
+                    ServerInspectorTabButton(
                       icon: _tabLabel(index).icon,
                       label: _tabLabel(index).label,
                       selected: _activeTab == index,
                       onPressed: () => _select(index),
                     ),
                   if (activeIsOverflow)
-                    _InspectorTabButton(
+                    ServerInspectorTabButton(
                       icon: _tabLabel(_activeTab).icon,
                       label: _tabLabel(_activeTab).label,
                       selected: true,
@@ -1227,6 +1674,7 @@ class _InspectorTabsState extends State<_InspectorTabs> {
 
   Widget _tabView(int index) => switch (index) {
     0 => ActivityTab(
+      gpuStats: widget.gpuStats,
       server: widget.server,
       connected: widget.connected,
       connectionError: widget.connectionError,
@@ -1312,60 +1760,6 @@ class _InspectorTabsState extends State<_InspectorTabs> {
       onConnect: widget.onConnect,
     ),
   };
-}
-
-/// One entry in the inspector strip. Selected entries take the primary color
-/// and a 2px rule, which is the whole affordance: no pills, no tab surfaces.
-class _InspectorTabButton extends StatelessWidget {
-  const _InspectorTabButton({
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.onPressed,
-  });
-
-  final IconData icon;
-  final String label;
-  final bool selected;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return InkWell(
-      onTap: onPressed,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: selected ? scheme.primary : Colors.transparent,
-              width: 2,
-            ),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: 18,
-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              label,
-              style: theme.textTheme.labelLarge?.copyWith(
-                color: selected ? scheme.primary : scheme.onSurfaceVariant,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 class _ServerIdentity extends ConsumerWidget {

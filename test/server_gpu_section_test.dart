@@ -87,7 +87,45 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('65%'), findsOneWidget);
-    expect(find.byType(LineChart), findsOneWidget);
+      expect(find.byType(LineChart), findsOneWidget);
     },
   );
+
+  testWidgets('external VM history keeps GPU gaps after switching views', (
+    tester,
+  ) async {
+    final first = DateTime(2027, 1, 1);
+    final last = snapshot(
+      first.add(const Duration(seconds: 30)),
+      utilization: 65,
+    );
+    final gap = ServerStats(
+      collectorId: 'pve-qga',
+      updatedAt: first.add(const Duration(seconds: 15)),
+    );
+    await tester.pumpWidget(
+      EasyLocalization(
+        supportedLocales: const [Locale('en', 'US')],
+        path: 'assets/translations',
+        fallbackLocale: const Locale('en', 'US'),
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              child: SingleChildScrollView(
+                child: ServerGpuSection(
+                  stats: last,
+                  history: [snapshot(first), gap, last],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final chart = tester.widget<LineChart>(find.byType(LineChart));
+    expect(chart.data.lineBarsData, hasLength(4));
+    expect(tester.takeException(), isNull);
+  });
 }

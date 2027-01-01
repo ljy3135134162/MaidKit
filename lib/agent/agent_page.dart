@@ -12,6 +12,10 @@ class AgentPage extends StatelessWidget {
     required this.onWorkingChanged,
     this.historyAsSheet = false,
     this.serverId,
+    this.vmid,
+    this.paused = false,
+    this.confirmVmOnOpen = false,
+    this.onKeepCurrent,
   });
 
   final String tabId;
@@ -23,6 +27,10 @@ class AgentPage extends StatelessWidget {
   /// a nested sidebar (used when embedded inside the workspace sidebar).
   final bool historyAsSheet;
   final int? serverId;
+  final int? vmid;
+  final bool paused;
+  final bool confirmVmOnOpen;
+  final VoidCallback? onKeepCurrent;
 
   @override
   Widget build(BuildContext context) {
@@ -33,6 +41,10 @@ class AgentPage extends StatelessWidget {
       onWorkingChanged: onWorkingChanged,
       historyAsSheet: historyAsSheet,
       serverId: serverId,
+      vmid: vmid,
+      paused: paused,
+      confirmVmOnOpen: confirmVmOnOpen,
+      onKeepCurrent: onKeepCurrent,
     );
   }
 }

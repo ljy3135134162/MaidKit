@@ -14,6 +14,7 @@ import 'package:maid_kit/theme.dart';
 import 'file_management_state.dart';
 import 'file_management_tab.dart';
 import 'server_connection_actions.dart';
+import 'pve_agent_selection.dart';
 import 'server_models.dart';
 import 'server_providers.dart';
 import 'terminal_session_adapter.dart';
@@ -28,10 +29,19 @@ const double workspaceSidebarMinWidth = 260.0;
 const double workspaceSidebarMaxWidth = 640.0;
 
 void openAgentForServer(BuildContext context, WidgetRef ref, Server server) {
+  final tab = ref.read(terminalTabsProvider).selectedTab;
+  final selected = ref
+      .read(pveAgentSelectionProvider)
+      .forSource(tab?.id, tab?.focusedPaneId);
+  final vmid = selected?.serverId == server.id ? selected?.vmid : null;
   if (MediaQuery.sizeOf(context).width < workspaceSidebarMinBreakpoint) {
     ref
         .read(terminalTabsProvider.notifier)
-        .openAgentChat(title: server.name, boundServerId: server.id);
+        .openAgentChat(
+          title: vmid == null ? server.name : '${server.name} · VM $vmid',
+          boundServerId: server.id,
+          boundVmId: vmid,
+        );
     return;
   }
   ref.read(workspaceSidebarProvider.notifier).openAgentForServer(server.id);
@@ -995,6 +1005,9 @@ class _SidebarAgentSection extends ConsumerStatefulWidget {
 
 class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
   final _openedServers = <int?>{};
+  final _openedVms = <(int, int)>{};
+  (int?, int?)? _confirmedFollowTarget;
+  (int?, int?)? _ignoredFollowTarget;
 
   @override
   Widget build(BuildContext context) {
@@ -1003,6 +1016,11 @@ class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
         ref.watch(serversProvider).asData?.value ?? const <Server>[];
     final selectedTab = ref.watch(terminalTabsProvider).selectedTab;
     final activeContent = selectedTab?.focusedPane?.tab;
+    final followedVm = sidebar.agentMode == SidebarAgentMode.follow
+        ? ref
+              .watch(pveAgentSelectionProvider)
+              .forSource(selectedTab?.id, selectedTab?.focusedPaneId)
+        : null;
     final activeServerId = activeContent != null && activeContent.serverId > 0
         ? activeContent.serverId
         : null;
@@ -1011,23 +1029,61 @@ class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
         selectedTab?.id == sidebar.agentOriginTabId &&
         selectedTab?.focusedPaneId == sidebar.agentOriginPaneId &&
         activeContent?.id == sidebar.agentOriginContentId;
-    final serverId = switch (sidebar.agentMode) {
+    final desiredServerId = switch (sidebar.agentMode) {
       SidebarAgentMode.follow =>
-        originStillSelected ? sidebar.agentServerId : activeServerId,
+        followedVm?.serverId ??
+            (originStillSelected ? sidebar.agentServerId : activeServerId),
       SidebarAgentMode.fixed => sidebar.agentServerId,
       SidebarAgentMode.global => null,
     };
-    if (serverId != null || sidebar.agentMode == SidebarAgentMode.global) {
+    final desiredVmid = followedVm?.serverId == desiredServerId
+        ? followedVm?.vmid
+        : null;
+    final desiredTarget = (desiredServerId, desiredVmid);
+    if (sidebar.agentMode == SidebarAgentMode.follow) {
+      _confirmedFollowTarget ??= (desiredServerId, null);
+      if (desiredVmid == null && _confirmedFollowTarget?.$2 == null) {
+        _confirmedFollowTarget = desiredTarget;
+      }
+      if (_ignoredFollowTarget != desiredTarget ||
+          desiredTarget == _confirmedFollowTarget) {
+        _ignoredFollowTarget = null;
+      }
+    } else {
+      _confirmedFollowTarget = null;
+      _ignoredFollowTarget = null;
+    }
+    final pendingTarget =
+        sidebar.agentMode == SidebarAgentMode.follow &&
+        desiredTarget != _confirmedFollowTarget &&
+        desiredTarget != _ignoredFollowTarget;
+    final currentTarget = sidebar.agentMode == SidebarAgentMode.follow
+        ? _confirmedFollowTarget!
+        : desiredTarget;
+    final serverId = currentTarget.$1;
+    final vmid = currentTarget.$2;
+    if (vmid != null && serverId != null) {
+      _openedVms.add((serverId, vmid));
+    } else if (serverId != null ||
+        sidebar.agentMode == SidebarAgentMode.global) {
       _openedServers.add(serverId);
     }
-    final selectedServer = servers
-        .where((server) => server.id == serverId)
-        .firstOrNull;
-    final label = sidebar.agentMode == SidebarAgentMode.global
-        ? 'sidebarAgentAllServers'.tr()
-        : serverId == null
-        ? 'sidebarAgentSelectServer'.tr()
-        : selectedServer?.name ?? 'agentServerGone'.tr();
+    String targetLabel((int?, int?) target) {
+      final hostId = target.$1;
+      final host = servers.where((server) => server.id == hostId).firstOrNull;
+      if (target.$2 case final vmid?) {
+        final vm = ref.read(pveAgentSelectionProvider).forVm(hostId, vmid);
+        return '${host?.name ?? 'VM'} → '
+            '${vm?.snapshot?.name ?? 'VM $vmid'} ($vmid) · '
+            '${'pveAgentReadOnlyTarget'.tr()}';
+      }
+      if (sidebar.agentMode == SidebarAgentMode.global) {
+        return 'sidebarAgentAllServers'.tr();
+      }
+      return host?.name ?? 'sidebarAgentSelectServer'.tr();
+    }
+
+    final label = targetLabel(currentTarget);
     return Column(
       children: [
         Padding(
@@ -1080,6 +1136,60 @@ class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
             ],
           ),
         ),
+        if (pendingTarget)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+            child: Material(
+              color: Theme.of(context).colorScheme.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('pveAgentSwitchPrompt'.tr()),
+                    Text(
+                      '${'pveAgentCurrentTarget'.tr()} ${targetLabel(currentTarget)}',
+                    ),
+                    Text(
+                      '${'pveAgentSelectedTarget'.tr()} ${targetLabel(desiredTarget)}',
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        FilledButton(
+                          onPressed: () => setState(() {
+                            _confirmedFollowTarget = desiredTarget;
+                            _ignoredFollowTarget = null;
+                          }),
+                          child: Text(
+                            desiredVmid == null
+                                ? 'pveAgentSwitchToHost'.tr()
+                                : 'pveAgentSwitchToVm'.tr(
+                                    args: ['$desiredVmid'],
+                                  ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _ignoredFollowTarget = desiredTarget;
+                          }),
+                          child: Text('pveAgentKeepCurrent'.tr()),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        if (_ignoredFollowTarget == desiredTarget &&
+            desiredTarget != currentTarget)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Text('${'pveAgentCurrentTarget'.tr()} $label'),
+          ),
         if (serverId == null && sidebar.agentMode != SidebarAgentMode.global)
           Expanded(child: Center(child: Text('sidebarAgentSelectServer'.tr())))
         else
@@ -1088,13 +1198,35 @@ class _SidebarAgentSectionState extends ConsumerState<_SidebarAgentSection> {
               children: [
                 for (final id in _openedServers)
                   Offstage(
-                    offstage: id != serverId,
+                    offstage: vmid != null || id != serverId,
                     child: ExcludeFocus(
-                      excluding: id != serverId,
+                      excluding: vmid != null || id != serverId,
                       child: AgentPage(
                         key: ValueKey('sidebar-agent-$id'),
                         tabId: 'workspace-sidebar-agent-$id',
                         serverId: id,
+                        paused: pendingTarget,
+                        autofocus: false,
+                        historyAsSheet: true,
+                        onTitleChanged: _noopTitle,
+                        onWorkingChanged: _noopWorking,
+                      ),
+                    ),
+                  ),
+                for (final target in _openedVms)
+                  Offstage(
+                    offstage: target != (serverId, vmid),
+                    child: ExcludeFocus(
+                      excluding: target != (serverId, vmid),
+                      child: AgentPage(
+                        key: ValueKey(
+                          'sidebar-agent-vm-${target.$1}-${target.$2}',
+                        ),
+                        tabId:
+                            'workspace-sidebar-agent-vm-${target.$1}-${target.$2}',
+                        serverId: target.$1,
+                        vmid: target.$2,
+                        paused: pendingTarget,
                         autofocus: false,
                         historyAsSheet: true,
                         onTitleChanged: _noopTitle,

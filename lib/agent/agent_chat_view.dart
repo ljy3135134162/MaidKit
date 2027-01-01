@@ -21,6 +21,7 @@ import 'package:maid_kit/servers/server_connection_actions.dart';
 import 'package:maid_kit/servers/remote_file_client_resolver.dart';
 import 'package:maid_kit/servers/server_models.dart';
 import 'package:maid_kit/servers/server_providers.dart';
+import 'package:maid_kit/servers/pve_agent_selection.dart';
 import 'package:maid_kit/servers/terminal_session_adapter.dart'
     show SudoPromptAutofill;
 import 'package:maid_kit/snippets/snippet_repository.dart';
@@ -95,6 +96,10 @@ class AgentChatView extends ConsumerStatefulWidget {
     required this.onWorkingChanged,
     this.historyAsSheet = false,
     this.serverId,
+    this.vmid,
+    this.paused = false,
+    this.confirmVmOnOpen = false,
+    this.onKeepCurrent,
   });
 
   final String tabId;
@@ -112,11 +117,35 @@ class AgentChatView extends ConsumerStatefulWidget {
   /// When set, this chat can execute host actions only on this server.
   final int? serverId;
 
+  /// A VM-bound chat can answer from its read-only monitoring snapshot only.
+  final int? vmid;
+  final bool paused;
+  final bool confirmVmOnOpen;
+  final VoidCallback? onKeepCurrent;
+
   @override
   ConsumerState<AgentChatView> createState() => _AgentChatViewState();
 }
 
 class _AgentChatViewState extends ConsumerState<AgentChatView> {
+  bool _vmConfirmed = false;
+
+  bool get _targetPaused =>
+      widget.paused ||
+      (widget.vmid != null && widget.confirmVmOnOpen && !_vmConfirmed);
+
+  PveAgentSelection? get _vmSelection {
+    if (widget.vmid == null) return null;
+    final selected = ref
+        .read(pveAgentSelectionProvider)
+        .forVm(widget.serverId, widget.vmid);
+    return selected?.hasFreshSnapshot == true ? selected : null;
+  }
+
+  bool _hasTarget(List<Server> servers) => widget.vmid == null
+      ? !_targetPaused && _serverTargets(servers).isNotEmpty
+      : !_targetPaused && _vmSelection != null;
+
   final _prompt = TextEditingController();
   final _promptFocus = FocusNode();
   final _showSidebar = ValueNotifier<bool>(false);
@@ -207,6 +236,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   /// own, so one that turns out not to be text shows its problem on the strip
   /// instead of failing the whole pick.
   Future<void> _attachFromPicker() async {
+    if (widget.vmid != null) return;
     final files = await FilePicker.pickFiles();
     if (files.isEmpty) return;
     await _addAttachments([
@@ -229,6 +259,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   /// Queues files dropped on the chat: the same path a picked file takes, with
   /// the macOS sandbox access a drag out of Finder needs.
   Future<void> _attachDropped(List<DropItem> items) async {
+    if (widget.vmid != null) return;
     if (_proposal != null) return;
     final queued = <AgentAttachment>[];
     for (final item in items.whereType<DropItemFile>()) {
@@ -506,7 +537,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     final attachments = List<AgentAttachment>.of(_attachments);
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        _serverTargets(servers).isEmpty ||
+        !_hasTarget(servers) ||
         _proposal != null) {
       return;
     }
@@ -551,7 +582,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         _working ||
         _proposal != null ||
         _queuedPrompts.isEmpty ||
-        _serverTargets(servers).isEmpty) {
+        !_hasTarget(servers)) {
       return;
     }
     final queued = _queuedPrompts.removeAt(0);
@@ -565,7 +596,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     final mentions = _liveMentions(text, List<AgentMention>.of(_mentions));
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        _serverTargets(servers).isEmpty ||
+        !_hasTarget(servers) ||
         _working ||
         _proposal != null) {
       return;
@@ -580,13 +611,15 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   ]) async {
     final servers = ref.read(serversProvider).asData?.value ?? const <Server>[];
     if ((text.isEmpty && attachments.isEmpty) ||
-        _serverTargets(servers).isEmpty ||
+        !_hasTarget(servers) ||
         _working ||
         _proposal != null) {
       return;
     }
     final targets = _serverTargets(servers);
-    final snippets = await ref.read(snippetRepositoryProvider).all();
+    final snippets = widget.vmid == null
+        ? await ref.read(snippetRepositoryProvider).all()
+        : const <ScriptSnippet>[];
     if (!mounted) return;
     final promptContent = agentUserContent(
       text,
@@ -618,9 +651,17 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
       final personality = await ref.read(agentPersonalityProvider.future);
       final redactSecrets = await ref.read(agentSecretRedactionProvider.future);
       if (!mounted) return;
-      final (mcpTools, skillTargets, mcpUnavailable) =
-          await _gatherCapabilities();
+      final (mcpTools, skillTargets, mcpUnavailable) = widget.vmid == null
+          ? await _gatherCapabilities()
+          : (const <AgentMcpToolTarget>[], const <AgentSkillTarget>[], null);
       if (!mounted) return;
+      final vmContext = widget.vmid == null
+          ? null
+          : _vmSelection?.readOnlyContext;
+      if (widget.vmid != null && vmContext == null) {
+        throw StateError('pveAgentSnapshotUnavailable'.tr());
+      }
+      if (_targetPaused) return;
       _activeMcpTools = mcpTools;
       _activeSkills = skillTargets;
       _activeMcpUnavailable = mcpUnavailable;
@@ -635,6 +676,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         reasoningEffort: _reasoning.effort,
         secretMiddleware: redactSecrets ? _secretMiddleware : null,
         boundServerId: widget.serverId,
+        readOnlyContext: vmContext,
       );
       _measureLiveContext(
         agent: agent,
@@ -717,6 +759,10 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     AgentProposal? proposal,
     bool autoApproved = false,
   ]) async {
+    if (_targetPaused) return;
+    if (widget.vmid != null) {
+      throw StateError('Read-only VM conversations cannot execute tools');
+    }
     final approvedProposal = proposal ?? _proposal;
     if (approvedProposal == null || _pendingPrompt == null) {
       return;
@@ -926,7 +972,8 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
 
   List<AgentServerTarget> _serverTargets(List<Server> servers) => [
     for (final server in servers)
-      if (widget.serverId == null || server.id == widget.serverId)
+      if (widget.vmid == null &&
+          (widget.serverId == null || server.id == widget.serverId))
         AgentServerTarget(
           id: server.id,
           name: server.name,
@@ -1267,6 +1314,9 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
 
   Future<void> _handleTurn(AgentTurn turn) async {
     final proposal = turn.proposal;
+    if (widget.vmid != null && proposal != null) {
+      throw StateError('Read-only VM conversations cannot execute tools');
+    }
     if (proposal == null) {
       _agentContext
         ..clear()
@@ -1338,6 +1388,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
             providerId: providerId,
             modelId: modelId,
             serverId: widget.serverId,
+            vmid: widget.vmid,
             messages: [
               for (final message in snapshot)
                 AgentConversationMessage(
@@ -1407,7 +1458,10 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
         .read(conversationStoreProvider)
         .conversation(id);
     if (!mounted || conversation == null) return;
-    if (conversation.serverId != widget.serverId) return;
+    if (conversation.serverId != widget.serverId ||
+        conversation.vmid != widget.vmid) {
+      return;
+    }
     setState(() {
       _conversationEpoch++;
       _queuedPrompts.clear();
@@ -1532,7 +1586,9 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
             (sheetRef.watch(agentConversationsProvider).asData?.value ??
                     const <AgentConversation>[])
                 .where(
-                  (conversation) => conversation.serverId == widget.serverId,
+                  (conversation) =>
+                      conversation.serverId == widget.serverId &&
+                      conversation.vmid == widget.vmid,
                 )
                 .toList();
         final scheme = Theme.of(context).colorScheme;
@@ -1692,6 +1748,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.vmid != null) ref.watch(pveAgentSelectionProvider);
     final cloudUser = ref.watch(cloudUserProvider).asData?.value;
     if (cloudUser != null && !_personalityProviderProvisioned) {
       _personalityProviderProvisioned = true;
@@ -1700,30 +1757,40 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     if (cloudUser == null) _personalityProviderProvisioned = false;
     final servers =
         ref.watch(serversProvider).asData?.value ?? const <Server>[];
-    final mcpServers =
-        ref.watch(mcpServersProvider).asData?.value ?? const <McpServer>[];
+    final mcpServers = widget.vmid == null
+        ? ref.watch(mcpServersProvider).asData?.value ?? const <McpServer>[]
+        : const <McpServer>[];
     final providers =
         ref.watch(agentProvidersProvider).asData?.value ??
         const <AgentProvider>[];
     final conversations =
         (ref.watch(agentConversationsProvider).asData?.value ??
                 const <AgentConversation>[])
-            .where((conversation) => conversation.serverId == widget.serverId)
+            .where(
+              (conversation) =>
+                  conversation.serverId == widget.serverId &&
+                  conversation.vmid == widget.vmid,
+            )
             .toList();
     // What a draft can name with `@`: the servers it may act on, the snippets
     // it may run, and the enabled skills. Skills are watched, so one enabled
     // in another pane shows up here without reopening the chat.
-    final mentionCandidates = _mentionCandidates(
-      servers: widget.serverId == null
-          ? servers
-          : servers.where((server) => server.id == widget.serverId).toList(),
-      snippets:
-          ref.watch(scriptSnippetsProvider).asData?.value ??
-          const <ScriptSnippet>[],
-      skills:
-          ref.watch(agentSkillsProvider).asData?.value ?? const <AgentSkill>[],
-      hiddenAddresses: ref.watch(hideServerAddressesProvider),
-    );
+    final mentionCandidates = widget.vmid != null
+        ? const <AgentMention>[]
+        : _mentionCandidates(
+            servers: widget.serverId == null
+                ? servers
+                : servers
+                      .where((server) => server.id == widget.serverId)
+                      .toList(),
+            snippets:
+                ref.watch(scriptSnippetsProvider).asData?.value ??
+                const <ScriptSnippet>[],
+            skills:
+                ref.watch(agentSkillsProvider).asData?.value ??
+                const <AgentSkill>[],
+            hiddenAddresses: ref.watch(hideServerAddressesProvider),
+          );
     final selectedProviderId =
         _activeProviderId ?? (providers.isEmpty ? null : providers.first.id);
     final models = selectedProviderId == null
@@ -2037,6 +2104,14 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
     required int? windowTokens,
     required List<AgentMention> mentionCandidates,
   }) {
+    final selection = _vmSelection;
+    final vmAvailable = widget.vmid == null || selection != null;
+    final hostName =
+        servers
+            .where((server) => server.id == widget.serverId)
+            .firstOrNull
+            ?.name ??
+        '';
     return DropTarget(
       onDragEntered: (_) => setState(() => _draggingFiles = true),
       onDragExited: (_) => setState(() => _draggingFiles = false),
@@ -2050,6 +2125,57 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (widget.vmid != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: Text(
+                    '${'pveAgentReadOnlyTarget'.tr()} $hostName → '
+                    '${selection?.snapshot?.name ?? 'VM ${widget.vmid}'} '
+                    '(${widget.vmid})'
+                    '${vmAvailable ? '' : ' · ${'pveAgentSnapshotUnavailable'.tr()}'}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              if (widget.vmid != null &&
+                  widget.confirmVmOnOpen &&
+                  !_vmConfirmed)
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Material(
+                    color: Theme.of(context).colorScheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('pveAgentSwitchPrompt'.tr()),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              FilledButton(
+                                onPressed: () =>
+                                    setState(() => _vmConfirmed = true),
+                                child: Text(
+                                  'pveAgentSwitchToVm'.tr(
+                                    args: ['${widget.vmid}'],
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: widget.onKeepCurrent,
+                                child: Text('pveAgentKeepCurrent'.tr()),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               Expanded(
                 child: Center(
                   child: ConstrainedBox(
@@ -2064,6 +2190,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
                 ),
               ),
               _buildComposerDock(
+                vmAvailable: vmAvailable,
                 compact: compact,
                 scheme: scheme,
                 windowTokens: windowTokens,
@@ -2165,6 +2292,7 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
   /// input does the same, and the 300ms ease keeps the change from reading as
   /// a blink.
   Widget _buildComposerDock({
+    required bool vmAvailable,
     required bool compact,
     required ColorScheme scheme,
     required int? windowTokens,
@@ -2213,7 +2341,8 @@ class _AgentChatViewState extends ConsumerState<AgentChatView> {
                     working: _working,
                     // A pending proposal owns the turn: its answer has to be run or
                     // declined before anything else can be sent.
-                    enabled: _proposal == null,
+                    enabled: _proposal == null && vmAvailable && !_targetPaused,
+                    allowAttachments: widget.vmid == null,
                     onAttach: _attachFromPicker,
                     onAttachText: _attachText,
                     onEditAttachment: _editAttachment,

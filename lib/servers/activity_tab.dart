@@ -12,6 +12,8 @@ import 'package:maid_kit/shared/presentation/empty_state.dart';
 import 'package:maid_kit/theme.dart';
 
 import 'activity_models.dart';
+import 'server_gpu_section.dart';
+import 'server_models.dart';
 import 'server_providers.dart';
 import 'maidcafe_stream.dart';
 import 'maidcafe_session_registry.dart';
@@ -28,6 +30,7 @@ class ActivityTab extends ConsumerStatefulWidget {
     required this.connectionError,
     required this.onConnect,
     required this.refreshInterval,
+    this.gpuStats,
   });
 
   final Server server;
@@ -35,6 +38,7 @@ class ActivityTab extends ConsumerStatefulWidget {
   final String? connectionError;
   final Future<void> Function() onConnect;
   final Duration refreshInterval;
+  final ServerStats? gpuStats;
 
   @override
   ConsumerState<ActivityTab> createState() => _ActivityTabState();
@@ -481,6 +485,13 @@ class _ActivityTabState extends ConsumerState<ActivityTab>
                   txColor: _netTxColor(scheme),
                 ),
               ),
+              if (widget.gpuStats?.gpus.isNotEmpty == true) ...[
+                const SizedBox(height: 12),
+                ServerGpuSection(
+                  key: ValueKey(widget.server.id),
+                  stats: widget.gpuStats!,
+                ),
+              ],
             ],
           ),
         ),

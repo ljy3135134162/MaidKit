@@ -44,6 +44,7 @@ class AgentComposer extends StatefulWidget {
     required this.reasoning,
     required this.onReasoningChanged,
     this.status,
+    this.allowAttachments = true,
   });
 
   final TextEditingController controller;
@@ -59,6 +60,7 @@ class AgentComposer extends StatefulWidget {
   /// False while a pending proposal owns the turn: nothing can be sent, and
   /// nothing can be attached to a message that cannot leave.
   final bool enabled;
+  final bool allowAttachments;
 
   /// Opens the file picker; what comes back is queued by the owner.
   final VoidCallback onAttach;
@@ -272,6 +274,7 @@ class _AgentComposerState extends State<AgentComposer> {
   void _handleChanged(String value) {
     final previous = _lastInput;
     _lastInput = value;
+    if (!widget.allowAttachments) return;
     if (_restoringInput) {
       _restoringInput = false;
       return;
@@ -404,14 +407,15 @@ class _AgentComposerState extends State<AgentComposer> {
             crossAxisAlignment: CrossAxisAlignment.end,
             mainAxisAlignment: .center,
             children: [
-              IconButton(
-                tooltip: 'agentAttachFiles'.tr(),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              if (widget.allowAttachments)
+                IconButton(
+                  tooltip: 'agentAttachFiles'.tr(),
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.enabled ? widget.onAttach : null,
+                  icon: const Icon(Symbols.attach_file),
                 ),
-                onPressed: widget.enabled ? widget.onAttach : null,
-                icon: const Icon(Symbols.attach_file),
-              ),
               Expanded(
                 child: TextField(
                   controller: widget.controller,

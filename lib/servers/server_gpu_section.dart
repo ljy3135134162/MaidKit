@@ -6,9 +6,10 @@ import 'server_models.dart';
 
 /// Live GPU readings from the detail page's existing metrics feed.
 class ServerGpuSection extends StatefulWidget {
-  const ServerGpuSection({super.key, required this.stats});
+  const ServerGpuSection({super.key, required this.stats, this.history});
 
   final ServerStats stats;
+  final List<ServerStats>? history;
 
   @override
   State<ServerGpuSection> createState() => _ServerGpuSectionState();
@@ -115,7 +116,12 @@ class _ServerGpuSectionState extends State<ServerGpuSection> {
                   SizedBox(
                     height: 72,
                     child: _GpuHistoryChart(
-                      samples: _history[gpu.index] ?? const [],
+                      samples: widget.history == null
+                          ? _history[gpu.index] ?? const []
+                          : [
+                              for (final snapshot in widget.history!)
+                                _sampleFor(snapshot, gpu),
+                            ],
                     ),
                   ),
                   const SizedBox(height: 6),
@@ -139,6 +145,19 @@ class _ServerGpuSectionState extends State<ServerGpuSection> {
           const SizedBox(height: 8),
         ],
       ],
+    );
+  }
+
+  _GpuSample _sampleFor(ServerStats snapshot, ServerGpuStats gpu) {
+    final match = snapshot.gpus
+        .where(
+          (candidate) =>
+              candidate.index == gpu.index && candidate.name == gpu.name,
+        )
+        .firstOrNull;
+    return _GpuSample(
+      match?.utilizationPercent,
+      match == null ? null : _memoryPercent(match),
     );
   }
 }
@@ -208,24 +227,36 @@ class _GpuHistoryChart extends StatelessWidget {
         ),
       );
     }
-    List<FlSpot> spots(double? Function(_GpuSample) metric) => [
-      for (var i = 0; i < samples.length; i++)
-        if (metric(samples[i]) case final value?)
-          FlSpot(i.toDouble(), value.clamp(0.0, 100.0)),
-    ];
+    List<List<FlSpot>> segments(double? Function(_GpuSample) metric) {
+      final result = <List<FlSpot>>[];
+      var current = <FlSpot>[];
+      for (var i = 0; i < samples.length; i++) {
+        final value = metric(samples[i]);
+        if (value == null) {
+          if (current.isNotEmpty) result.add(current);
+          current = <FlSpot>[];
+          continue;
+        }
+        current.add(FlSpot(i.toDouble(), value.clamp(0.0, 100.0)));
+      }
+      if (current.isNotEmpty) result.add(current);
+      return result;
+    }
+
     final bars =
         [
-              (spots((sample) => sample.utilization), scheme.primary),
-              (spots((sample) => sample.memory), scheme.tertiary),
+              (segments((sample) => sample.utilization), scheme.primary),
+              (segments((sample) => sample.memory), scheme.tertiary),
             ]
-            .where((entry) => entry.$1.isNotEmpty)
-            .map(
-              (entry) => LineChartBarData(
-                spots: entry.$1,
-                color: entry.$2,
-                barWidth: 2,
-                isCurved: false,
-                dotData: const FlDotData(show: false),
+            .expand(
+              (entry) => entry.$1.map(
+                (part) => LineChartBarData(
+                  spots: part,
+                  color: entry.$2,
+                  barWidth: 2,
+                  isCurved: false,
+                  dotData: FlDotData(show: part.length == 1),
+                ),
               ),
             )
             .toList();

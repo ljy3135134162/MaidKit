@@ -76,6 +76,35 @@ void main() {
     );
   });
 
+  test(
+    'VM conversations retain their VM ID separately from host history',
+    () async {
+      final vmId = await store.saveConversation(
+        const AgentConversationDraft(
+          title: 'VM 102',
+          serverId: 7,
+          vmid: 102,
+          messages: [AgentConversationMessage(role: 'user', text: 'GPU?')],
+        ),
+      );
+      final hostId = await store.saveConversation(
+        const AgentConversationDraft(
+          title: 'Host',
+          serverId: 7,
+          messages: [AgentConversationMessage(role: 'user', text: 'CPU?')],
+        ),
+      );
+      final reopened = AgentConversationStore(directory: temp);
+      expect((await reopened.conversation(vmId))?.vmid, 102);
+      expect((await reopened.conversation(hostId))?.vmid, isNull);
+      final vmHistory = (await reopened.list()).where(
+        (conversation) =>
+            conversation.serverId == 7 && conversation.vmid == 102,
+      );
+      expect(vmHistory.single.id, vmId);
+    },
+  );
+
   test('list returns conversations newest first', () async {
     final first = await store.saveConversation(
       draft('A', const [AgentConversationMessage(role: 'user', text: 'a')]),

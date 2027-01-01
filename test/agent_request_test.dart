@@ -106,6 +106,7 @@ void main() {
     AgentSecretMiddleware? secretMiddleware,
     http.Client Function()? httpClientFactory,
     int? boundServerId,
+    String? readOnlyContext,
   }) => SshAgentService(
     AgentConfiguration(
       providerId: 1,
@@ -118,7 +119,72 @@ void main() {
     secretMiddleware: secretMiddleware,
     httpClientFactory: httpClientFactory,
     boundServerId: boundServerId,
+    readOnlyContext: readOnlyContext,
   );
+
+  test(
+    'VM snapshot request exposes no host tools or server inventory',
+    () async {
+      final agent = service(
+        AgentReasoning.modelDefault,
+        boundServerId: 7,
+        readOnlyContext: '{"vmid":102,"gpu":"RTX 3060"}',
+      );
+      final turn = await agent.request(
+        servers: const [
+          AgentServerTarget(
+            id: 7,
+            name: 'PVE',
+            host: 'host.example',
+            username: 'root',
+          ),
+        ],
+        prompt: 'GPU status?',
+      );
+      final body = endpoint.bodies.single;
+      expect(body.containsKey('tools'), isFalse);
+      final system = (body['messages'] as List).first['content'] as String;
+      expect(system, contains('"vmid":102'));
+      expect(system, isNot(contains('host.example')));
+      expect(turn.proposal, isNull);
+    },
+  );
+
+  test('VM snapshot request rejects an unsolicited tool call', () async {
+    endpoint.scriptedResponses.add([
+      {
+        'choices': [
+          {
+            'delta': {
+              'tool_calls': [
+                {
+                  'index': 0,
+                  'id': 'unexpected',
+                  'type': 'function',
+                  'function': {
+                    'name': 'run_command',
+                    'arguments': jsonEncode({
+                      'server_id': 7,
+                      'command': 'hostname',
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+    final agent = service(
+      AgentReasoning.modelDefault,
+      readOnlyContext: '{"vmid":102}',
+    );
+    await expectLater(
+      agent.request(servers: const [], prompt: 'status?'),
+      throwsA(isA<StateError>()),
+    );
+    expect(endpoint.bodies.single.containsKey('tools'), isFalse);
+  });
 
   test(
     'server-bound request advertises one host and rejects another',

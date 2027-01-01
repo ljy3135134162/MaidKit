@@ -18,6 +18,8 @@ import 'package:maid_kit/agent/agent_selection.dart';
 import 'package:maid_kit/agent/conversation_store.dart';
 import 'package:maid_kit/data/local/app_database.dart';
 import 'package:maid_kit/servers/server_providers.dart';
+import 'package:maid_kit/servers/pve_agent_selection.dart';
+import 'package:maid_kit/servers/pve_vm_monitor.dart';
 import 'package:maid_kit/servers/ssh_connection_manager.dart';
 import 'package:maid_kit/servers/tabs_screen.dart';
 import 'package:maid_kit/servers/terminal_color_scheme.dart';
@@ -161,6 +163,23 @@ WorkspaceTab _tab(String id, SessionTab content) => WorkspaceTab(
   panes: {id: TabPane(id: id, tab: content)},
   layout: SessionLayoutLeaf(id),
   focusedPaneId: id,
+);
+
+PveVmSnapshot _vmSnapshot(int vmid) => PveVmSnapshot(
+  vmid: vmid,
+  name: 'VM $vmid',
+  running: true,
+  cpuPercent: 20,
+  memoryBytes: 2048,
+  maxMemoryBytes: 4096,
+  diskReadBytes: 0,
+  diskWriteBytes: 0,
+  networkInBytes: 0,
+  networkOutBytes: 0,
+  passthroughCount: 1,
+  guestAgentEnabled: true,
+  gpus: const [],
+  collectedAt: DateTime.now(),
 );
 
 void main() {
@@ -527,6 +546,78 @@ void main() {
       );
     },
   );
+
+  testWidgets('VM target changes pause chat until explicitly chosen', (
+    tester,
+  ) async {
+    final container = await pumpWorkspace(
+      tester,
+      servers: [_server(1, 'PVE')],
+      withAgentProviders: true,
+    );
+    container.read(terminalTabsProvider.notifier).state = TerminalTabsState(
+      tabs: [
+        _tab('dashboard', const DashboardTab()),
+        _tab('pve', _terminalTab(1, 'PVE')),
+      ],
+      selectedTabId: 'pve',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('sidebarShow'.tr()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('sidebarAgent'.tr()));
+    await tester.pumpAndSettle();
+
+    final selection = container.read(pveAgentSelectionProvider.notifier);
+    selection.setSelection(
+      1,
+      102,
+      _vmSnapshot(102),
+      sourceTabId: 'pve',
+      sourcePaneId: 'pve',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('pveAgentSwitchToVm'.tr(args: ['102'])), findsOneWidget);
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .paused,
+      true,
+    );
+
+    await tester.tap(find.text('pveAgentKeepCurrent'.tr()));
+    await tester.pumpAndSettle();
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .paused,
+      false,
+    );
+    selection.updateSnapshot(
+      1,
+      102,
+      _vmSnapshot(102),
+      sourceTabId: 'pve',
+      sourcePaneId: 'pve',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('pveAgentSwitchPrompt'.tr()), findsNothing);
+
+    selection.setSelection(
+      1,
+      103,
+      _vmSnapshot(103),
+      sourceTabId: 'pve',
+      sourcePaneId: 'pve',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('pveAgentSwitchToVm'.tr(args: ['103'])), findsOneWidget);
+    await tester.tap(find.text('pveAgentSwitchToVm'.tr(args: ['103'])));
+    await tester.pumpAndSettle();
+    expect(
+      (find.byType(AgentChatView).evaluate().single.widget as AgentChatView)
+          .vmid,
+      103,
+    );
+  });
 
   testWidgets('opening from the other split pane targets that server', (
     tester,

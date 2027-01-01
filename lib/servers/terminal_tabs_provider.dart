@@ -277,11 +277,13 @@ class AgentChatSessionTab extends SessionTab {
     required this.title,
     this.working = false,
     this.boundServerId,
+    this.boundVmId,
   }) : super(serverId: boundServerId ?? -1, serverName: 'Agent');
 
   final String title;
   final bool working;
   final int? boundServerId;
+  final int? boundVmId;
 
   AgentChatSessionTab copyWith({String? title, bool? working}) =>
       AgentChatSessionTab(
@@ -289,6 +291,7 @@ class AgentChatSessionTab extends SessionTab {
         title: title ?? this.title,
         working: working ?? this.working,
         boundServerId: boundServerId,
+        boundVmId: boundVmId,
       );
 
   @override
@@ -1386,11 +1389,13 @@ class TerminalTabsNotifier extends Notifier<TerminalTabsState> {
     String title = '',
     String? paneId,
     int? boundServerId,
+    int? boundVmId,
   }) {
     final tab = AgentChatSessionTab(
       id: 'agent-${DateTime.now().microsecondsSinceEpoch}',
       title: title,
       boundServerId: boundServerId,
+      boundVmId: boundVmId,
     );
     _insertTab(tab, targetPaneId: paneId);
     return tab;
