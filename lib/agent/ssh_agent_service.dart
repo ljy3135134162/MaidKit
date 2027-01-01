@@ -10,6 +10,9 @@ import 'package:http/http.dart' as http;
 import 'package:maid_kit/agent/mcp_client.dart' show withSafeToRunProperty;
 
 import 'agent_cancel_token.dart';
+import 'dns_lookup_failure_stub.dart'
+    if (dart.library.io) 'dns_lookup_failure_io.dart'
+    as dns_lookup;
 import 'agent_repository.dart';
 import 'agent_secret_middleware.dart';
 import 'token_counter.dart';
@@ -403,6 +406,14 @@ String settleTerminalOutput(String value) {
 /// A deliberately small remote-tool boundary. The model can propose actions,
 /// but this class never executes one until the UI explicitly calls [execute].
 class SshAgentService {
+  static const _dnsRetryDelays = [
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 500),
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 3),
+  ];
+
   SshAgentService(
     this._configuration, {
     String personality = '',
@@ -410,11 +421,14 @@ class SshAgentService {
     this.hideServerAddresses = false,
     this.reasoningEffort,
     this.secretMiddleware,
+    http.Client Function()? httpClientFactory,
   }) : _personality = personality.trim(),
-       _uiLanguage = uiLanguage.trim().isEmpty ? 'en' : uiLanguage.trim();
+       _uiLanguage = uiLanguage.trim().isEmpty ? 'en' : uiLanguage.trim(),
+       _httpClientFactory = httpClientFactory ?? http.Client.new;
   final AgentConfiguration _configuration;
   final String _personality;
   final String _uiLanguage;
+  final http.Client Function() _httpClientFactory;
 
   /// When enabled, the system prompt redacts server hosts and instructs the
   /// model to never repeat addresses in its replies (tool calls may still
@@ -925,25 +939,42 @@ Use tools to inspect or make the requested remote change. You can save reusable 
     final estimatedPromptTokens =
         AgentTokenCounter.estimateMessages(outboundMessages) +
         AgentTokenCounter.estimateTools(toolSchemas);
-    final client = http.Client();
+    final client = _httpClientFactory();
     cancelToken?.register(client.close);
     try {
-      final request = http.Request('POST', _endpoint())
-        ..headers.addAll({
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${_configuration.apiKey}',
-        })
-        ..body = jsonEncode({
-          'model': _configuration.model,
-          'stream': true,
-          'temperature': 0.2,
-          // Sent only when a level was chosen: a model that does not know the
-          // field refuses the turn, so the untouched state leaves it out.
-          if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
-          'tools': toolSchemas,
-          'messages': outboundMessages,
-        });
-      final response = await client.send(request);
+      final endpoint = _endpoint();
+      final requestBody = jsonEncode({
+        'model': _configuration.model,
+        'stream': true,
+        'temperature': 0.2,
+        // Sent only when a level was chosen: a model that does not know the
+        // field refuses the turn, so the untouched state leaves it out.
+        if (reasoningEffort != null) 'reasoning_effort': reasoningEffort,
+        'tools': toolSchemas,
+        'messages': outboundMessages,
+      });
+      http.StreamedResponse response;
+      for (var attempt = 0; ; attempt++) {
+        cancelToken?.throwIfCancelled();
+        final request = http.Request('POST', endpoint)
+          // A redirected POST may already have reached its first destination.
+          ..followRedirects = !dns_lookup.canRetryDnsLookup
+          ..headers.addAll({
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ${_configuration.apiKey}',
+          })
+          ..body = requestBody;
+        try {
+          response = await client.send(request);
+          break;
+        } catch (error) {
+          if (attempt >= _dnsRetryDelays.length ||
+              !dns_lookup.isDnsLookupFailure(error)) {
+            rethrow;
+          }
+          await _waitForDnsRetry(_dnsRetryDelays[attempt], cancelToken);
+        }
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final body = await response.stream.bytesToString();
         throw RequestFailedException(
@@ -1056,6 +1087,28 @@ Use tools to inspect or make the requested remote change. You can save reusable 
     } finally {
       cancelToken?.unregister(client.close);
       client.close();
+    }
+  }
+
+  Future<void> _waitForDnsRetry(
+    Duration delay,
+    AgentCancelToken? cancelToken,
+  ) async {
+    cancelToken?.throwIfCancelled();
+    final ready = Completer<void>();
+    final timer = Timer(delay, ready.complete);
+    void wake() {
+      if (!ready.isCompleted) ready.complete();
+    }
+
+    cancelToken?.register(wake);
+    try {
+      if (cancelToken?.isCancelled ?? false) wake();
+      await ready.future;
+      cancelToken?.throwIfCancelled();
+    } finally {
+      cancelToken?.unregister(wake);
+      timer.cancel();
     }
   }
 

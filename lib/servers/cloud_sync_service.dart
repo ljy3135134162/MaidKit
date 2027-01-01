@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:maid_kit/shared/services/secure_storage.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:uuid/uuid.dart';
 
@@ -293,7 +294,7 @@ class CloudSyncService {
     Dio? dio,
     bool? isWeb,
   }) : _vaultKey = base64UrlEncode(utf8.encode(vaultId)),
-       _storage = secureStorage ?? const FlutterSecureStorage(),
+       _storage = secureStorage ?? maidKitSecureStorage,
        _dio = maidKitDio(dio),
        _isWeb = isWeb ?? kIsWeb;
 

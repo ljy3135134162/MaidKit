@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dart_openai/dart_openai.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:maid_kit/agent/agent_attachment.dart';
 import 'package:maid_kit/agent/agent_reasoning.dart';
 import 'package:maid_kit/agent/agent_repository.dart';
@@ -72,6 +76,21 @@ class _FakeEndpoint {
   Future<void> stop() async => _server?.close(force: true);
 }
 
+class _WrappedDnsException extends http.ClientException
+    implements SocketException {
+  _WrappedDnsException(Uri uri)
+    : super("Failed host lookup: '${uri.host}'", uri);
+
+  @override
+  InternetAddress? get address => null;
+
+  @override
+  OSError? get osError => const OSError('nodename nor servname provided', 8);
+
+  @override
+  int? get port => null;
+}
+
 void main() {
   late _FakeEndpoint endpoint;
 
@@ -85,6 +104,7 @@ void main() {
   SshAgentService service(
     AgentReasoning reasoning, {
     AgentSecretMiddleware? secretMiddleware,
+    http.Client Function()? httpClientFactory,
   }) => SshAgentService(
     AgentConfiguration(
       providerId: 1,
@@ -95,7 +115,137 @@ void main() {
     ),
     reasoningEffort: reasoning.effort,
     secretMiddleware: secretMiddleware,
+    httpClientFactory: httpClientFactory,
   );
+
+  test(
+    'DNS lookup failure retries the same chat body with fresh requests',
+    () async {
+      final requests = <http.Request>[];
+      final client = MockClient((request) async {
+        requests.add(request);
+        if (requests.length < 3) throw _WrappedDnsException(request.url);
+        return http.Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+          'data: [DONE]\n\n',
+          200,
+        );
+      });
+
+      final turn = await service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => client,
+      ).request(servers: const [], prompt: 'hello');
+
+      expect(turn.text, 'ok');
+      expect(requests, hasLength(3));
+      expect(requests.map((request) => request.body).toSet(), hasLength(1));
+      expect(requests.every((request) => !request.followRedirects), isTrue);
+      expect(identical(requests[0], requests[1]), isFalse);
+    },
+  );
+
+  test('other socket failures are not retried', () async {
+    var attempts = 0;
+    final client = MockClient((request) async {
+      attempts++;
+      throw const SocketException('Connection refused');
+    });
+
+    await expectLater(
+      service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => client,
+      ).request(servers: const [], prompt: 'hello'),
+      throwsA(isA<SocketException>()),
+    );
+    expect(attempts, 1);
+  });
+
+  test('HTTP and stream failures are not retried', () async {
+    var httpAttempts = 0;
+    final httpClient = MockClient((request) async {
+      httpAttempts++;
+      return http.Response('Unavailable', 503);
+    });
+    await expectLater(
+      service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => httpClient,
+      ).request(servers: const [], prompt: 'hello'),
+      throwsA(isA<RequestFailedException>()),
+    );
+    expect(httpAttempts, 1);
+
+    var redirectAttempts = 0;
+    final redirectClient = MockClient((request) async {
+      redirectAttempts++;
+      expect(request.followRedirects, isFalse);
+      return http.Response('', 302, headers: {'location': '/elsewhere'});
+    });
+    await expectLater(
+      service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => redirectClient,
+      ).request(servers: const [], prompt: 'hello'),
+      throwsA(isA<RequestFailedException>()),
+    );
+    expect(redirectAttempts, 1);
+
+    var streamAttempts = 0;
+    final streamClient = MockClient.streaming((request, body) async {
+      streamAttempts++;
+      return http.StreamedResponse(
+        Stream<List<int>>.error(_WrappedDnsException(request.url)),
+        200,
+      );
+    });
+    await expectLater(
+      service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => streamClient,
+      ).request(servers: const [], prompt: 'hello'),
+      throwsA(isA<SocketException>()),
+    );
+    expect(streamAttempts, 1);
+  });
+
+  test('cancellation interrupts the DNS retry delay', () async {
+    final firstFailure = Completer<void>();
+    var attempts = 0;
+    final client = MockClient((request) async {
+      attempts++;
+      firstFailure.complete();
+      throw _WrappedDnsException(request.url);
+    });
+    final token = AgentCancelToken();
+    final request = service(
+      AgentReasoning.modelDefault,
+      httpClientFactory: () => client,
+    ).request(servers: const [], prompt: 'hello', cancelToken: token);
+
+    await firstFailure.future;
+    token.cancel();
+    await expectLater(request, throwsA(isA<AgentCancelledException>()));
+    expect(attempts, 1);
+  });
+
+  test('DNS retries stop after a bounded number of attempts', () async {
+    var attempts = 0;
+    final client = MockClient((request) async {
+      attempts++;
+      throw _WrappedDnsException(request.url);
+    });
+
+    await expectLater(
+      service(
+        AgentReasoning.modelDefault,
+        httpClientFactory: () => client,
+      ).request(servers: const [], prompt: 'hello'),
+      throwsA(isA<SocketException>()),
+    );
+    expect(attempts, 6);
+  });
 
   test('no chosen level leaves reasoning_effort off the request', () async {
     final turn = await service(AgentReasoning.modelDefault)

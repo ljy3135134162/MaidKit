@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 
 import 'package:maid_kit/data/local/app_database.dart';
+import 'package:maid_kit/shared/services/secure_storage.dart';
 
 class VaultLockedException implements Exception {
   const VaultLockedException();
@@ -43,7 +44,7 @@ class VaultService {
        _isWeb = isWeb ?? kIsWeb,
        _biometricKey =
            '${_biometricKeyPrefix}_${base64UrlEncode(utf8.encode(vaultId))}',
-       _secureStorage = secureStorage ?? const FlutterSecureStorage();
+       _secureStorage = secureStorage ?? maidKitSecureStorage;
 
   static const _biometricKeyPrefix = 'maidkit_vault_data_key';
   static const _syncPassphraseKeyPrefix = 'maidkit_vault_sync_passphrase';
@@ -58,7 +59,7 @@ class VaultService {
     required String newVaultId,
     FlutterSecureStorage? secureStorage,
   }) async {
-    final storage = secureStorage ?? const FlutterSecureStorage();
+    final storage = secureStorage ?? maidKitSecureStorage;
     for (final prefix in [_biometricKeyPrefix, _syncPassphraseKeyPrefix]) {
       final oldKey = _key(prefix, oldVaultId);
       final newKey = _key(prefix, newVaultId);
@@ -282,7 +283,7 @@ class VaultService {
   }
 
   Future<void> disableBiometricUnlock() =>
-      _secureStorage.delete(key: _biometricKey);
+      deleteMaidKitSecureStorageKeyIfPresent(_secureStorage, _biometricKey);
 
   Future<void> lock() async {
     _dataKey = null;
@@ -332,15 +333,21 @@ class VaultService {
     } finally {
       await _database.customStatement('PRAGMA foreign_keys = ON');
     }
-    await _secureStorage.delete(key: _biometricKey);
-    await _secureStorage.delete(key: _syncPassphraseKey);
+    await deleteMaidKitSecureStorageKeyIfPresent(_secureStorage, _biometricKey);
+    await deleteMaidKitSecureStorageKeyIfPresent(
+      _secureStorage,
+      _syncPassphraseKey,
+    );
     _syncPassphrases.remove(_vaultId);
     _dataKey = null;
   }
 
   Future<void> discardNewVault() async {
     await _database.delete(_database.vaultMetadata).go();
-    await _secureStorage.delete(key: _syncPassphraseKey);
+    await deleteMaidKitSecureStorageKeyIfPresent(
+      _secureStorage,
+      _syncPassphraseKey,
+    );
     await lock();
   }
 

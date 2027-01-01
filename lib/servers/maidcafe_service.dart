@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:maid_kit/shared/services/secure_storage.dart';
 
 import '../containers/container_list_tile.dart';
 import '../containers/container_models.dart';
@@ -705,7 +706,7 @@ class MaidCafeService {
     this._accessToken,
   }) : baseUrl = normalizeMaidCafeUrl(baseUrl),
        _dio = maidKitDio(dio),
-       _secureStorage = secureStorage ?? const FlutterSecureStorage() {
+       _secureStorage = secureStorage ?? maidKitSecureStorage {
     _dio.options.connectTimeout ??= const Duration(seconds: 10);
     _dio.options.sendTimeout ??= const Duration(seconds: 10);
     _dio.options.receiveTimeout ??= const Duration(seconds: 15);

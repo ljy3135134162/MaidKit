@@ -4,7 +4,6 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
@@ -27,6 +26,7 @@ import 'package:maid_kit/agent/agent_selection.dart';
 import 'package:maid_kit/agent/billing_service.dart';
 import 'package:maid_kit/agent/personality_service.dart';
 import 'package:maid_kit/shared/presentation/app_scaffold.dart';
+import 'package:maid_kit/shared/services/secure_storage.dart';
 import 'package:maid_kit/shared/services/widget_sync_service.dart';
 
 import 'app_theme_preferences.dart';
@@ -426,7 +426,7 @@ Future<void> migrateLegacyVault({required String defaultName}) async {
   final persistedPath = await storage.persistentPath(managedPath);
   final stableId = storage.vaultId(managedPath);
 
-  final secureStorage = const FlutterSecureStorage();
+  final secureStorage = maidKitSecureStorage;
   for (final prefix in [
     'maidkit_cloud_sync',
     'maidkit_vault_data_key',
